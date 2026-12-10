@@ -313,6 +313,14 @@ fn node_to_json(
 
     map.insert("aria".into(), serde_json::Value::Object(aria));
 
+    // The node's bounds in physical pixels, as the platform adapters hit-test them (Snafu).
+    if let Some(rect) = node.bounds() {
+        map.insert(
+            "bounds".into(),
+            json!({ "x0": rect.x0, "y0": rect.y0, "x1": rect.x1, "y1": rect.y1 }),
+        );
+    }
+
     serde_json::Value::Object(map)
 }
 

@@ -1,6 +1,7 @@
 mod app_menu;
 mod keyboard;
 mod keystroke;
+mod native_objects;
 mod platform_info;
 
 #[cfg(all(target_os = "linux", feature = "wayland"))]
@@ -85,6 +86,54 @@ use uuid::Uuid;
 pub use app_menu::*;
 pub use keyboard::*;
 pub use keystroke::*;
+pub use native_objects::{MacNativeDragPasteboard, NativeObjectOps, NativeUrl};
+
+/// Copyable per-window snapshot of the Windows AppWindow caption (Snafu), on by default
+/// (`SNAFU_DISABLE_NATIVE_CAPTION=1` opts out). There is no any-window global flag: UI
+/// reads its own window's state through [`Window::app_window_caption_state`]. Elsewhere
+/// the inactive default is the only value.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CaptionChromeState {
+    /// Whether the native caption is attached to this window; failure and detach reset
+    /// it, restoring the app's own controls.
+    pub active: bool,
+    /// The SDK title bar's measured height in logical pixels, if attached.
+    pub caption_height: Option<Pixels>,
+    /// The SDK title bar's left inset in logical pixels, if attached.
+    pub left_inset: Option<Pixels>,
+    /// The SDK title bar's right inset in logical pixels, if attached.
+    pub right_inset: Option<Pixels>,
+}
+
+/// App-authored window-control geometry from one completed frame, plain data only
+/// (Snafu). The window publishes it after the rendered-frame swap; the Windows platform
+/// turns the Drag and Passthrough rectangles into native non-client regions.
+/// Coordinates are logical client pixels already clipped by each control's content mask,
+/// with drag rectangles covered by a later mouse-blocking hitbox removed whole.
+///
+/// `identity` and `metric_revision` are left 0 by the publisher: the platform stamps
+/// its own native-lifetime identity and metric revision on receipt and rejects stored
+/// payloads that no longer match. The rest describe the frame the geometry was measured
+/// under, so a consumer can reject a payload that predates a resize or DPI change.
+#[cfg(any(target_os = "windows", test))]
+#[doc(hidden)]
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct WindowControlLayout {
+    /// Drag (caption) rectangles.
+    pub drag: Vec<Bounds<Pixels>>,
+    /// Areas that must route as client input (for example a full-height rail).
+    pub passthrough: Vec<Bounds<Pixels>>,
+    /// The platform's native-lifetime identity; stamped by the platform.
+    pub identity: u64,
+    /// Monotonic per-window frame counter at publication time.
+    pub frame: u64,
+    /// The logical client extent the layout was computed under.
+    pub client_size: Size<Pixels>,
+    /// The scale factor the layout was computed under.
+    pub scale_factor: f32,
+    /// The platform's metric revision; stamped by the platform.
+    pub metric_revision: u64,
+}
 
 /// Whether the platform is presenting a window's frames.
 ///
@@ -480,6 +529,10 @@ pub trait Platform: 'static {
 
     fn open_url(&self, url: &str);
     fn on_open_urls(&self, callback: Box<dyn FnMut(Vec<String>)>);
+
+    /// Receive each delivered URL as an owned native object before the string path
+    /// (Snafu; macOS only, ignored elsewhere).
+    fn on_open_native_urls(&self, _callback: Box<dyn FnMut(Vec<NativeUrl>)>) {}
     fn register_url_scheme(&self, url: &str) -> Task<Result<()>>;
 
     fn prompt_for_paths(
@@ -618,6 +671,12 @@ pub trait Platform: 'static {
     fn path_for_auxiliary_executable(&self, name: &str) -> Result<PathBuf>;
 
     fn set_cursor_style(&self, style: CursorStyle);
+
+    /// Show a native image cursor (Snafu). Platforms without custom cursors show
+    /// the arrow.
+    fn set_custom_cursor(&self, _cursor: &CustomCursor) {
+        self.set_cursor_style(CursorStyle::Arrow);
+    }
 
     /// Hides the mouse cursor until the user moves the mouse over one of
     /// this application's windows.
@@ -1370,7 +1429,30 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     /// outside of any window update.
     fn on_display_changed(&self, callback: Box<dyn FnMut()>);
     fn on_should_close(&self, callback: Box<dyn FnMut() -> bool>);
-    fn on_hit_test_window_control(&self, callback: Box<dyn FnMut() -> Option<WindowControlArea>>);
+    /// Registers a callback that classifies a client-space position as a window control
+    /// area (Snafu: the position is passed in). It receives the position being classified,
+    /// in client logical pixels, and resolves it against the most recently completed frame;
+    /// it must not depend on or establish any prior mouse-move or hover delivery.
+    fn on_hit_test_window_control(
+        &self,
+        callback: Box<dyn FnMut(Point<Pixels>) -> Option<WindowControlArea>>,
+    );
+    /// Registers a callback invoked when this window's native caption chrome state changes
+    /// outside a GPUI frame (Snafu: the Windows caption's attach, detach and metric
+    /// updates). It must mark the window dirty. The platform invokes it outside every SDK
+    /// call and GPUI borrow, once per changed snapshot. Platforms without the native
+    /// caption never store or invoke it.
+    fn on_caption_chrome_changed(&self, _callback: Box<dyn FnMut()>) {}
+    /// Publishes the completed-frame window-control layout (Snafu; see
+    /// [`WindowControlLayout`]). Implementations only queue the plain payload; drawing
+    /// never calls into the SDK.
+    #[cfg(any(target_os = "windows", test))]
+    fn publish_window_control_layout(&self, _layout: WindowControlLayout) {}
+    /// This window's native AppWindow caption snapshot (Snafu). Platforms without the
+    /// Windows native caption return the inactive default.
+    fn app_window_caption_state(&self) -> CaptionChromeState {
+        CaptionChromeState::default()
+    }
     fn on_close(&self, callback: Box<dyn FnOnce()>);
 
     /// Adds a platform view beneath the window's rendered content, hidden
@@ -1411,6 +1493,12 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
         &self,
         _callback: Box<dyn FnMut(crate::KeyDownEvent) -> bool>,
     ) {
+    }
+
+    /// The pasteboard of the drag operation whose Submit is being dispatched (Snafu;
+    /// macOS only). `None` outside that dispatch.
+    fn native_drag_pasteboard(&self) -> Option<MacNativeDragPasteboard> {
+        None
     }
     fn on_appearance_changed(&self, callback: Box<dyn FnMut()>);
     fn on_button_layout_changed(&self, _callback: Box<dyn FnMut()>) {}
@@ -3325,6 +3413,59 @@ pub enum CursorStyle {
     /// A cursor indicating that the operation will result in a context menu
     /// corresponds to the CSS cursor value `context-menu`
     ContextualMenu,
+
+    /// No visible pointer (Snafu): the app draws its own cursor, such as a brush ring,
+    /// while the pointer is over the given area. Platforms without a way to hide the
+    /// pointer show the arrow.
+    None,
+}
+
+/// A PNG-backed native image cursor (Snafu), for platforms with custom cursors.
+#[derive(Clone, Debug)]
+pub struct CustomCursor {
+    png_data: Arc<[u8]>,
+    size: Size<Pixels>,
+    hotspot: Point<Pixels>,
+    id: u64,
+}
+
+impl CustomCursor {
+    /// Build a cursor from PNG data and its logical-pixel size and hotspot.
+    pub fn new(png_data: Arc<[u8]>, size: Size<Pixels>, hotspot: Point<Pixels>) -> Self {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        png_data.hash(&mut hasher);
+        f32::from(size.width).to_bits().hash(&mut hasher);
+        f32::from(size.height).to_bits().hash(&mut hasher);
+        f32::from(hotspot.x).to_bits().hash(&mut hasher);
+        f32::from(hotspot.y).to_bits().hash(&mut hasher);
+        Self {
+            png_data,
+            size,
+            hotspot,
+            id: hasher.finish(),
+        }
+    }
+
+    /// The PNG-encoded cursor image.
+    pub fn png_data(&self) -> &[u8] {
+        &self.png_data
+    }
+
+    /// The cursor image's size in logical pixels.
+    pub fn size(&self) -> Size<Pixels> {
+        self.size
+    }
+
+    /// The image-space point that tracks the pointer.
+    pub fn hotspot(&self) -> Point<Pixels> {
+        self.hotspot
+    }
+
+    /// A stable identity for the image, size and hotspot, so platforms can skip
+    /// rebuilding an unchanged cursor.
+    pub fn id(&self) -> u64 {
+        self.id
+    }
 }
 
 /// A clipboard item that should be copied to the clipboard

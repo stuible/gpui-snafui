@@ -1,3 +1,6 @@
+use crate::CaptionChromeState;
+#[cfg(any(target_os = "windows", test))]
+use crate::WindowControlLayout;
 use crate::{
     AnyWindowHandle, Bounds, Decorations, DevicePixels, DispatchEventResult, DisplayId, GpuSpecs,
     HeadlessAtlas, KeyDownEvent, NativeViewId, Pixels, Platform, PlatformAtlas, PlatformDisplay,
@@ -19,7 +22,6 @@ use std::{
 };
 
 pub(crate) struct TestWindowState {
-    a11y_callbacks: Option<crate::A11yCallbacks>,
     pub(crate) bounds: Bounds<Pixels>,
     pub(crate) handle: AnyWindowHandle,
     display: Rc<dyn PlatformDisplay>,
@@ -33,7 +35,22 @@ pub(crate) struct TestWindowState {
     renderer: Option<Box<dyn PlatformHeadlessRenderer>>,
     pub(crate) should_close_handler: Option<Box<dyn FnMut() -> bool>>,
     close_callback: Option<Box<dyn FnOnce()>>,
-    hit_test_window_control_callback: Option<Box<dyn FnMut() -> Option<WindowControlArea>>>,
+    hit_test_window_control_callback:
+        Option<Box<dyn FnMut(Point<Pixels>) -> Option<WindowControlArea>>>,
+    /// Snafu: whether simulated pointer input is inside the window.
+    hovered: bool,
+    /// Snafu: the pointer position from the last simulated pointer event, reported as a
+    /// real platform reports the pointer (resizes re-read it).
+    mouse_position: Point<Pixels>,
+    caption_chrome_changed_callback: Option<Box<dyn FnMut()>>,
+    /// Snafu: the accessibility adapter's callbacks, so tests can act as a screen reader.
+    a11y_callbacks: Option<Rc<crate::A11yCallbacks>>,
+    /// Snafu: the caption snapshot the platform reports; tests install one to exercise
+    /// the measured native-header layout.
+    pub(crate) caption_state: CaptionChromeState,
+    /// Snafu: every control layout the window published, in order.
+    #[cfg(any(target_os = "windows", test))]
+    pub(crate) published_layouts: Vec<WindowControlLayout>,
     attached_native_views: Rc<Cell<usize>>,
     focused_native_view: Option<NativeViewId>,
     hit_test_native_view_callback: Option<Box<dyn FnMut(Point<Pixels>) -> Option<NativeViewId>>>,
@@ -101,10 +118,9 @@ impl TestWindow {
 
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn simulate_accessibility_activation(&self) {
-        let callbacks = self.0.lock().a11y_callbacks.take();
+        let callbacks = self.0.lock().a11y_callbacks.clone();
         if let Some(callbacks) = callbacks {
             (callbacks.activation)();
-            self.0.lock().a11y_callbacks = Some(callbacks);
         }
     }
 
@@ -120,7 +136,6 @@ impl TestWindow {
             None => Arc::new(HeadlessAtlas::default()),
         };
         Self(Rc::new(Mutex::new(TestWindowState {
-            a11y_callbacks: None,
             bounds: params.bounds,
             display,
             platform,
@@ -134,6 +149,13 @@ impl TestWindow {
             should_close_handler: None,
             close_callback: None,
             hit_test_window_control_callback: None,
+            hovered: false,
+            mouse_position: Point::default(),
+            caption_chrome_changed_callback: None,
+            a11y_callbacks: None,
+            caption_state: CaptionChromeState::default(),
+            #[cfg(any(target_os = "windows", test))]
+            published_layouts: Vec::new(),
             input_callback: None,
             active_status_change_callback: None,
             visibility: WindowVisibility::Visible,
@@ -379,7 +401,91 @@ impl TestWindow {
         self.0.lock().request_frame_callback = Some(callback);
     }
 
+    /// Simulates a native window-control hit-test query at `point`, in client logical
+    /// pixels (Snafu), the way a real hit-test message does: take, call, restore.
+    pub fn simulate_window_control_hit_test(
+        &mut self,
+        point: Point<Pixels>,
+    ) -> Option<WindowControlArea> {
+        let mut lock = self.0.lock();
+        let mut callback = lock.hit_test_window_control_callback.take()?;
+        drop(lock);
+        let area = callback(point);
+        self.0.lock().hit_test_window_control_callback = Some(callback);
+        area
+    }
+
+    /// Replaces the caption snapshot as a real attach, detach or metric update does
+    /// (Snafu), then fires the chrome-changed callback once if the snapshot changed.
+    pub fn set_caption_chrome_state(&mut self, state: CaptionChromeState) {
+        let mut lock = self.0.lock();
+        if lock.caption_state == state {
+            return;
+        }
+        lock.caption_state = state;
+        let Some(mut callback) = lock.caption_chrome_changed_callback.take() else {
+            return;
+        };
+        drop(lock);
+        callback();
+        self.0.lock().caption_chrome_changed_callback = Some(callback);
+    }
+
+    /// Send an assistive-technology action request, as a screen reader would (Snafu).
+    pub fn simulate_a11y_action(&self, request: accesskit::ActionRequest) {
+        let callbacks = self.0.lock().a11y_callbacks.clone();
+        if let Some(callbacks) = callbacks {
+            (callbacks.action)(request);
+        }
+    }
+
+    /// The control layouts published since the window opened, oldest first (Snafu).
+    #[cfg(any(target_os = "windows", test))]
+    pub fn published_window_control_layouts(&self) -> Vec<WindowControlLayout> {
+        self.0.lock().published_layouts.clone()
+    }
+
+    /// Snafu: pointer moves and exits update hover the way a real window reports it,
+    /// so cursor styles apply in tests.
+    fn update_hover_status(&self, position: Option<Point<Pixels>>) {
+        let mut lock = self.0.lock();
+        let size = lock.bounds.size;
+        let hovered = position.is_some_and(|position| {
+            position.x >= Pixels::ZERO
+                && position.y >= Pixels::ZERO
+                && position.x < size.width
+                && position.y < size.height
+        });
+        if lock.hovered == hovered {
+            return;
+        }
+        lock.hovered = hovered;
+        let Some(mut callback) = lock.hover_status_change_callback.take() else {
+            return;
+        };
+        drop(lock);
+        callback(hovered);
+        self.0.lock().hover_status_change_callback = Some(callback);
+    }
+
     pub fn simulate_input(&mut self, event: PlatformInput) -> bool {
+        let position = match &event {
+            PlatformInput::MouseMove(event) => Some(event.position),
+            PlatformInput::MouseDown(event) => Some(event.position),
+            PlatformInput::MouseUp(event) => Some(event.position),
+            _ => None,
+        };
+        if let Some(position) = position {
+            self.0.lock().mouse_position = position;
+        }
+        match &event {
+            PlatformInput::MouseMove(event) => {
+                self.activate();
+                self.update_hover_status(Some(event.position));
+            }
+            PlatformInput::MouseExited(_) => self.update_hover_status(None),
+            _ => {}
+        }
         let mut lock = self.0.lock();
         let Some(mut callback) = lock.input_callback.take() else {
             return false;
@@ -400,10 +506,6 @@ impl TestWindow {
 }
 
 impl PlatformWindow for TestWindow {
-    fn a11y_init(&self, callbacks: crate::A11yCallbacks) {
-        self.0.lock().a11y_callbacks = Some(callbacks);
-    }
-
     fn visual_viewport_bounds(&self) -> Bounds<Pixels> {
         let state = self.0.lock();
         state
@@ -465,7 +567,7 @@ impl PlatformWindow for TestWindow {
     }
 
     fn mouse_position(&self) -> Point<Pixels> {
-        Point::default()
+        self.0.lock().mouse_position
     }
 
     fn modifiers(&self) -> crate::Modifiers {
@@ -527,7 +629,7 @@ impl PlatformWindow for TestWindow {
     }
 
     fn is_hovered(&self) -> bool {
-        false
+        self.0.lock().hovered
     }
 
     fn background_appearance(&self) -> WindowBackgroundAppearance {
@@ -661,7 +763,10 @@ impl PlatformWindow for TestWindow {
         self.0.lock().close_callback = Some(callback);
     }
 
-    fn on_hit_test_window_control(&self, callback: Box<dyn FnMut() -> Option<WindowControlArea>>) {
+    fn on_hit_test_window_control(
+        &self,
+        callback: Box<dyn FnMut(Point<Pixels>) -> Option<WindowControlArea>>,
+    ) {
         self.0.lock().hit_test_window_control_callback = Some(callback);
     }
 
@@ -702,6 +807,23 @@ impl PlatformWindow for TestWindow {
 
     fn on_native_view_focused(&self, callback: Box<dyn FnMut(NativeViewId)>) {
         self.0.lock().native_view_focused_callback = Some(callback);
+    }
+
+    fn a11y_init(&self, callbacks: crate::A11yCallbacks) {
+        self.0.lock().a11y_callbacks = Some(Rc::new(callbacks));
+    }
+
+    fn on_caption_chrome_changed(&self, callback: Box<dyn FnMut()>) {
+        self.0.lock().caption_chrome_changed_callback = Some(callback);
+    }
+
+    fn app_window_caption_state(&self) -> CaptionChromeState {
+        self.0.lock().caption_state
+    }
+
+    #[cfg(any(target_os = "windows", test))]
+    fn publish_window_control_layout(&self, layout: WindowControlLayout) {
+        self.0.lock().published_layouts.push(layout);
     }
 
     fn on_appearance_changed(&self, callback: Box<dyn FnMut()>) {

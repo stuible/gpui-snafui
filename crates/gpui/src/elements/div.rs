@@ -19,12 +19,13 @@ use crate::{
     Action, AnyDrag, AnyElement, AnyTooltip, AnyView, App, BackGestureEvent, Bounds, ClickEvent,
     DispatchPhase, Display, Element, ElementId, Entity, EntityId, ExternalDragPayload,
     ExternalDragPayloadSource, FileDropEvent, FocusHandle, Global, GlobalElementId, Hitbox,
-    HitboxBehavior, HitboxId, InspectorElementId, IsZero, KeyContext, KeyDownEvent, KeyUpEvent,
-    KeyboardButton, KeyboardClickEvent, LayoutId, LongPressEvent, ModifiersChangedEvent,
-    MouseButton, MouseClickEvent, MouseDownEvent, MouseExitEvent, MouseMoveEvent,
-    MousePressureEvent, MouseUpEvent, OngoingScroll, Overflow, ParentElement, PinchEvent, Pixels,
-    Point, Render, ScrollEvent, SharedString, Size, Style, StyleRefinement, Styled, Task,
-    TooltipId, TouchPhase, Visibility, Window, WindowControlArea, point, px, size,
+    HitboxBehavior, HitboxId, InspectorElementId, IntoElement, IsZero, KeyContext, KeyDownEvent,
+    KeyUpEvent, KeyboardButton, KeyboardClickEvent, LayoutId, LongPressEvent,
+    ModifiersChangedEvent, MouseButton, MouseClickEvent, MouseDownEvent, MouseExitEvent,
+    MouseMoveEvent, MousePressureEvent, MouseUpEvent, OngoingScroll, Overflow, ParentElement,
+    PinchEvent, Pixels, Point, Render, ScrollEvent, ScrollSource, SharedString, Size, Style,
+    StyleRefinement, Styled, Task, TooltipId, TouchPhase, Visibility, Window, WindowControlArea,
+    point, px, size,
 };
 use gpui_util::{ResultExt, collections::FxHashMap};
 use refineable::Refineable;
@@ -2537,6 +2538,36 @@ impl Interactivity {
             || window.is_inspector_picking(cx)
     }
 
+    /// The farthest this box's content can scroll on each axis. Zero on an axis whose padded
+    /// content fits, so the wheel cannot move it.
+    fn scroll_max(&self, bounds: Bounds<Pixels>, style: &Style, window: &Window) -> Point<Pixels> {
+        fn round_to_two_decimals(pixels: Pixels) -> Pixels {
+            const ROUNDING_FACTOR: f32 = 100.0;
+            (pixels * ROUNDING_FACTOR).round() / ROUNDING_FACTOR
+        }
+
+        let rem_size = window.rem_size();
+        // Taffy lays the box out with the padding snapped to the device pixel
+        // grid (`to_taffy`); recomputed unsnapped, e.g. py_1 at a fractional
+        // rem size, it exceeds `bounds` and leaves the box scrollable by the
+        // sub-pixel difference.
+        let padding = style
+            .padding
+            .to_pixels(bounds.size.into(), rem_size)
+            .map(|edge| window.pixel_snap(*edge));
+        let padding_size = size(padding.left + padding.right, padding.top + padding.bottom);
+        // The floating point values produced by Taffy and ours often vary
+        // slightly after ~5 decimal places. This can lead to cases where after
+        // subtracting these, the container becomes scrollable for less than
+        // 0.00000x pixels. As we generally don't benefit from a precision that
+        // high for the maximum scroll, we round the scroll max to 2 decimal
+        // places here.
+        let padded_content_size = self.content_size + padding_size;
+        Point::from(padded_content_size - bounds.size)
+            .map(round_to_two_decimals)
+            .max(&Default::default())
+    }
+
     fn clamp_scroll_position(
         &self,
         bounds: Bounds<Pixels>,
@@ -2544,11 +2575,6 @@ impl Interactivity {
         window: &mut Window,
         _cx: &mut App,
     ) -> Point<Pixels> {
-        fn round_to_two_decimals(pixels: Pixels) -> Pixels {
-            const ROUNDING_FACTOR: f32 = 100.0;
-            (pixels * ROUNDING_FACTOR).round() / ROUNDING_FACTOR
-        }
-
         if let Some(scroll_offset) = self.scroll_offset.as_ref() {
             let mut scroll_to_bottom = false;
             if let Some(scroll_handle) = self.tracked_scroll_handle.as_ref() {
@@ -2568,26 +2594,7 @@ impl Interactivity {
                 .as_ref()
                 .map(|handle| handle.0.borrow_mut());
 
-            let rem_size = window.rem_size();
-            // Taffy lays the box out with the padding snapped to the device pixel
-            // grid (`to_taffy`); recomputed unsnapped, e.g. py_1 at a fractional
-            // rem size, it exceeds `bounds` and leaves the box scrollable by the
-            // sub-pixel difference.
-            let padding = style
-                .padding
-                .to_pixels(bounds.size.into(), rem_size)
-                .map(|edge| window.pixel_snap(*edge));
-            let padding_size = size(padding.left + padding.right, padding.top + padding.bottom);
-            // The floating point values produced by Taffy and ours often vary
-            // slightly after ~5 decimal places. This can lead to cases where after
-            // subtracting these, the container becomes scrollable for less than
-            // 0.00000x pixels. As we generally don't benefit from a precision that
-            // high for the maximum scroll, we round the scroll max to 2 decimal
-            // places here.
-            let padded_content_size = self.content_size + padding_size;
-            let scroll_max = Point::from(padded_content_size - bounds.size)
-                .map(round_to_two_decimals)
-                .max(&Default::default());
+            let scroll_max = self.scroll_max(bounds, style, window);
             // Clamp scroll offset in case scroll max is smaller now (e.g., if children
             // were removed or the bounds became larger).
             let mut scroll_offset = scroll_offset.borrow_mut();
@@ -2706,7 +2713,9 @@ impl Interactivity {
                                                 window,
                                                 cx,
                                             );
-                                            self.paint_scroll_listener(hitbox, &style, window, cx);
+                                            self.paint_scroll_listener(
+                                                hitbox, bounds, &style, window, cx,
+                                            );
                                         }
 
                                         self.paint_keyboard_listeners(window, cx);
@@ -3105,7 +3114,7 @@ impl Interactivity {
                             && mouse_down.button == MouseButton::Left
                         {
                             *clicked_state.borrow_mut() = ElementClickedState::default();
-                            let cursor_offset = event.position - hitbox.origin;
+                            let cursor_offset = mouse_down.position - hitbox.origin;
                             let drag = (listener.render)(
                                 listener.value.as_ref(),
                                 cursor_offset,
@@ -3448,6 +3457,7 @@ impl Interactivity {
     fn paint_scroll_listener(
         &self,
         hitbox: &Hitbox,
+        bounds: Bounds<Pixels>,
         style: &Style,
         window: &mut Window,
         _cx: &mut App,
@@ -3458,6 +3468,7 @@ impl Interactivity {
             let allow_concurrent_scroll = style.allow_concurrent_scroll;
             let restrict_scroll_to_axis = style.restrict_scroll_to_axis;
             let line_height = window.line_height();
+            let scroll_max = self.scroll_max(bounds, style, window);
             let hitbox = hitbox.clone();
             let current_view = window.current_view();
             window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
@@ -3493,6 +3504,17 @@ impl Interactivity {
                         }
                         _ => Pixels::ZERO,
                     };
+                    // A pointer wheel that this container can scroll is consumed, including
+                    // at its boundary, so the host page does not scroll underneath it. This
+                    // is decided before the concurrent-axis lock below, so a diagonal wheel
+                    // over a scrollable axis is still consumed. Touch pans are not reported
+                    // here, so touch scrolling is unchanged.
+                    if event.source == ScrollSource::Pointer
+                        && ((!delta_x.is_zero() && scroll_max.x > px(0.))
+                            || (!delta_y.is_zero() && scroll_max.y > px(0.)))
+                    {
+                        window.prevent_default();
+                    }
                     if !allow_concurrent_scroll && !delta_x.is_zero() && !delta_y.is_zero() {
                         if delta_x.abs() > delta_y.abs() {
                             delta_y = Pixels::ZERO;
@@ -4570,8 +4592,9 @@ impl ScrollHandle {
 mod tests {
     use super::*;
     use crate::{
-        AnyWindowHandle, AppContext as _, Context, GestureTuning, InputEvent, IntoElement,
-        Keystroke, MouseMoveEvent, ScrollDelta, TestAppContext, TouchEvent, TouchId, canvas,
+        AnyWindowHandle, AppContext as _, Context, Entity, GestureTuning, InputEvent, IntoElement,
+        Keystroke, Modifiers, MouseMoveEvent, PlatformInput, ScrollDelta, ScrollEvent,
+        ScrollSource, TestAppContext, TouchEvent, TouchId, VisualTestContext, canvas,
         util::FluentBuilder as _,
     };
     use std::{cell::Cell, rc::Weak};
@@ -5978,6 +6001,217 @@ mod tests {
         assert_eq!(scroll_handle.offset().x, px(-100.));
     }
 
+    /// Renders its content as a view. Scroll listeners register against the view that paints
+    /// them, so a bare element cannot exercise them.
+    struct ScrollTestView(Rc<dyn Fn() -> AnyElement>);
+
+    impl Render for ScrollTestView {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            (self.0)()
+        }
+    }
+
+    fn scroll_view(
+        cx: &mut VisualTestContext,
+        content: impl Fn() -> AnyElement + 'static,
+    ) -> Entity<ScrollTestView> {
+        cx.new(|_| ScrollTestView(Rc::new(content)))
+    }
+
+    /// Draws the view in a 100x50 box at the window origin.
+    fn draw_box(cx: &mut VisualTestContext, view: &Entity<ScrollTestView>) {
+        let view = view.clone();
+        cx.draw(point(px(0.), px(0.)), size(px(100.), px(50.)), |_, _| {
+            view.into_any_element()
+        });
+    }
+
+    fn wheel(delta: Point<Pixels>, source: ScrollSource) -> PlatformInput {
+        PlatformInput::Scroll(ScrollEvent {
+            position: point(px(10.), px(10.)),
+            delta: ScrollDelta::Pixels(delta),
+            source,
+            ..Default::default()
+        })
+    }
+
+    /// Sends `input` to the drawn window and reports whether GPUI consumed it, which is
+    /// what `default_prevented` means for a pointer scroll.
+    fn dispatch_consumed(cx: &mut VisualTestContext, input: PlatformInput) -> bool {
+        cx.update(|window, cx| window.dispatch_event(input, cx).default_prevented)
+    }
+
+    /// A 100x50 `overflow_y_scroll` box holding one child `child_height` tall.
+    fn vertical_scroll_box(child_height: Pixels, handle: Option<&ScrollHandle>) -> Stateful<Div> {
+        let container = div()
+            .id("container")
+            .w(px(100.))
+            .h(px(50.))
+            .overflow_y_scroll()
+            .child(div().w_full().h(child_height));
+        match handle {
+            Some(handle) => container.track_scroll(handle),
+            None => container,
+        }
+    }
+
+    #[gpui::test]
+    fn wheel_over_plain_div_is_not_consumed(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let view = scroll_view(cx, || div().w(px(100.)).h(px(50.)).into_any());
+        draw_box(cx, &view);
+
+        assert!(!dispatch_consumed(
+            cx,
+            wheel(point(px(0.), px(-20.)), ScrollSource::Pointer)
+        ));
+    }
+
+    #[gpui::test]
+    fn wheel_over_overflowing_scroll_container_is_consumed(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let handle = ScrollHandle::new();
+        let view = scroll_view(cx, move || {
+            vertical_scroll_box(px(200.), Some(&handle)).into_any()
+        });
+        draw_box(cx, &view);
+
+        assert!(dispatch_consumed(
+            cx,
+            wheel(point(px(0.), px(-20.)), ScrollSource::Pointer)
+        ));
+    }
+
+    #[gpui::test]
+    fn wheel_over_fitting_scroll_container_is_not_consumed(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let handle = ScrollHandle::new();
+        let view = scroll_view(cx, move || {
+            vertical_scroll_box(px(40.), Some(&handle)).into_any()
+        });
+        draw_box(cx, &view);
+
+        assert!(!dispatch_consumed(
+            cx,
+            wheel(point(px(0.), px(-20.)), ScrollSource::Pointer)
+        ));
+    }
+
+    #[gpui::test]
+    fn wheel_over_scroll_container_without_tracked_handle_is_consumed(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let view = scroll_view(cx, || vertical_scroll_box(px(200.), None).into_any());
+        draw_box(cx, &view);
+
+        assert!(dispatch_consumed(
+            cx,
+            wheel(point(px(0.), px(-20.)), ScrollSource::Pointer)
+        ));
+    }
+
+    #[gpui::test]
+    fn horizontal_scroll_container_consumes_vertical_wheel_only_when_not_axis_restricted(
+        cx: &mut TestAppContext,
+    ) {
+        let cx = cx.add_empty_window();
+        let horizontal_box = |restrict: bool| {
+            let container = div()
+                .id("container")
+                .w(px(100.))
+                .h(px(50.))
+                .overflow_x_scroll()
+                .child(div().w(px(300.)).h(px(40.)));
+            if restrict {
+                container.restrict_scroll_to_axis().into_any()
+            } else {
+                container.into_any()
+            }
+        };
+
+        let unrestricted = scroll_view(cx, move || horizontal_box(false));
+        draw_box(cx, &unrestricted);
+        assert!(dispatch_consumed(
+            cx,
+            wheel(point(px(0.), px(-20.)), ScrollSource::Pointer)
+        ));
+
+        let restricted = scroll_view(cx, move || horizontal_box(true));
+        draw_box(cx, &restricted);
+        assert!(!dispatch_consumed(
+            cx,
+            wheel(point(px(0.), px(-20.)), ScrollSource::Pointer)
+        ));
+    }
+
+    #[gpui::test]
+    fn wheel_at_scroll_boundary_is_still_consumed(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let handle = ScrollHandle::new();
+        let view = scroll_view(cx, {
+            let handle = handle.clone();
+            move || vertical_scroll_box(px(200.), Some(&handle)).into_any()
+        });
+        draw_box(cx, &view);
+
+        // Scroll to the bottom, then redraw so the offset is clamped to the boundary.
+        assert!(dispatch_consumed(
+            cx,
+            wheel(point(px(0.), px(-500.)), ScrollSource::Pointer)
+        ));
+        draw_box(cx, &view);
+        assert_eq!(handle.offset().y, -handle.max_offset().y);
+
+        assert!(dispatch_consumed(
+            cx,
+            wheel(point(px(0.), px(-20.)), ScrollSource::Pointer)
+        ));
+    }
+
+    #[gpui::test]
+    fn touch_pan_over_scroll_container_is_not_reported_as_consumed(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let handle = ScrollHandle::new();
+        let view = scroll_view(cx, move || {
+            vertical_scroll_box(px(200.), Some(&handle)).into_any()
+        });
+        draw_box(cx, &view);
+
+        assert!(!dispatch_consumed(
+            cx,
+            wheel(point(px(0.), px(-20.)), ScrollSource::Touch)
+        ));
+    }
+
+    #[gpui::test]
+    fn wheel_over_fitting_container_nested_in_overflowing_container_is_consumed(
+        cx: &mut TestAppContext,
+    ) {
+        let cx = cx.add_empty_window();
+        let view = scroll_view(cx, || {
+            div()
+                .id("outer")
+                .w(px(100.))
+                .h(px(50.))
+                .overflow_y_scroll()
+                .child(
+                    div()
+                        .id("inner")
+                        .w(px(100.))
+                        .h(px(50.))
+                        .overflow_y_scroll()
+                        .child(div().w_full().h(px(40.))),
+                )
+                .child(div().w_full().h(px(100.)))
+                .into_any()
+        });
+        draw_box(cx, &view);
+
+        assert!(dispatch_consumed(
+            cx,
+            wheel(point(px(0.), px(-20.)), ScrollSource::Pointer)
+        ));
+    }
+
     struct ContentSizedGrid;
 
     impl Render for ContentSizedGrid {
@@ -6015,5 +6249,61 @@ mod tests {
         assert_eq!(bounds("cell-0").origin.x, px(0.));
         assert_eq!(bounds("cell-1").origin.x, px(100.));
         assert_eq!(bounds("cell-2").origin.x, px(300.));
+    }
+
+    struct DragGhost;
+
+    impl Render for DragGhost {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div().size(px(10.))
+        }
+    }
+
+    struct DragSourceView {
+        offsets: Rc<RefCell<Vec<Point<Pixels>>>>,
+    }
+
+    impl Render for DragSourceView {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let offsets = self.offsets.clone();
+            div().size_full().child(
+                div()
+                    .id("drag-source")
+                    .ml(px(20.))
+                    .mt(px(20.))
+                    .size(px(50.))
+                    .on_drag((), move |_, offset, _, cx| {
+                        offsets.borrow_mut().push(offset);
+                        cx.new(|_| DragGhost)
+                    }),
+            )
+        }
+    }
+
+    /// A fast first move can cross the drag threshold by many pixels. The grab offset must
+    /// still be where the button went down, or the ghost trails the pointer by that jump for
+    /// the whole drag.
+    #[gpui::test]
+    fn drag_offset_is_measured_from_the_press_not_the_first_move(cx: &mut TestAppContext) {
+        let offsets = Rc::new(RefCell::new(Vec::new()));
+        let (_, cx) = cx.add_window_view({
+            let offsets = offsets.clone();
+            move |_, _| DragSourceView { offsets }
+        });
+        cx.simulate_mouse_move(point(px(30.), px(30.)), None, Modifiers::default());
+        cx.simulate_mouse_down(
+            point(px(30.), px(30.)),
+            MouseButton::Left,
+            Modifiers::default(),
+        );
+        cx.simulate_mouse_move(
+            point(px(52.), px(41.)),
+            MouseButton::Left,
+            Modifiers::default(),
+        );
+
+        assert_eq!(*offsets.borrow(), vec![point(px(10.), px(10.))]);
+        let active = cx.update(|_, cx| cx.active_drag.as_ref().map(|drag| drag.cursor_offset));
+        assert_eq!(active, Some(point(px(10.), px(10.))));
     }
 }
