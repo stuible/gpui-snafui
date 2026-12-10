@@ -8,8 +8,15 @@ GPUI to [Snafu](https://github.com/stuible/image-snafu-rust). Its branches:
 - **`main`**: an untouched mirror of upstream `main`. Never commit to it; update it with
   `gh repo sync stuible/gpui-snafui --branch main`.
 
-Current base: GPUI `v0.3.0`; pinned tag `snafu-v0.3.0`. `git diff v0.3.0 snafu` shows
-Snafu's changes, and Snafu's `third_party/gpui/SNAFU_GPUI.md` explains each one. The
+Current base: GPUI `v0.3.0`. Snafu's changes are one commit per area (GPUI core, macOS,
+Windows, web), each saying what it changes and why:
+`git log --first-parent --oneline v0.3.0..snafu` lists them, and `git diff v0.3.0 snafu`
+shows them together. Snafu's `third_party/gpui/SNAFU_GPUI.md` records the pin.
+
+The same changes were first published as one squashed commit, `ac293078b9` (tag
+`snafu-v0.3.0`). The per-area series replaced it without a force-push: `snafu` merges that
+commit with `-s ours`, so its tree is unchanged and earlier pins stay reachable. Read the
+history with `--first-parent` to skip it. The
 [previous fork](https://github.com/stuible/snafu-gpui), built on the Zed repository, is
 archived and serves only pins from before December 10, 2026.
 
@@ -31,14 +38,8 @@ keep this routine.
    ```
 
    Keep Snafu's hooks. Where upstream now covers a patch, resolve to upstream's behaviour
-   and note the retired patch in the merge message.
-
-   **At the next upgrade only (owner decision, December 10, 2026):** `v0.3.0` carries
-   Snafu's patches as one squashed commit. Instead of merging, rebuild them on the new tag
-   as one commit per area (GPUI core, macOS, Windows, web), each saying what it changes and
-   why, and drop what upstream now covers. Then merge `snafu` into the result with
-   `git merge -s ours snafu` so `snafu` still fast-forwards and every earlier pin stays
-   reachable. Upgrades after that merge as above.
+   and note the retired patch in the merge message. Put a fix to a patch in a commit
+   named for its area, so each area's history stays readable.
 3. **Build Snafu against the checkout.** Add a temporary
    `[patch."https://github.com/stuible/gpui-snafui"]` section to Snafu's `Cargo.toml` that
    points each GPUI crate at this checkout, then run `cargo check --all-targets` on macOS,
