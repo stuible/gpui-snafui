@@ -4,7 +4,8 @@ This fork of [standalone GPUI](https://github.com/zed-industries/gpui) exists on
 GPUI to [Snafu](https://github.com/stuible/image-snafu-rust). Its branches:
 
 - **`snafu`** (default): a stable GPUI tag plus Snafu's patches. Snafu pins one commit of it
-  in `Cargo.toml`, and every pinned commit is also tagged `snafu-v<GPUI version>`.
+  in `Cargo.toml`, and every pinned commit is also tagged `snafu-v<GPUI version>`, with `-2`, `-3` and so on
+  for later pins on the same GPUI release.
 - **`main`**: an untouched mirror of upstream `main`. Never commit to it; update it with
   `gh repo sync stuible/gpui-snafui --branch main`.
 
