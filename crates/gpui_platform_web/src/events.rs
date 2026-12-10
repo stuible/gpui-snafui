@@ -652,7 +652,6 @@ impl WebWindowInner {
         let this = Rc::clone(self);
         self.listen_non_passive("wheel", move |event: JsValue| {
             let event: web_sys::WheelEvent = event.unchecked_into();
-            event.prevent_default();
 
             let mouse_event: &web_sys::MouseEvent = event.as_ref();
             let position = mouse_position_in_element(mouse_event);
@@ -673,13 +672,22 @@ impl WebWindowInner {
                 current_state.modifiers = modifiers;
             }
 
-            this.dispatch_input(PlatformInput::Scroll(ScrollEvent {
+            let result = this.dispatch_input(PlatformInput::Scroll(ScrollEvent {
                 position,
                 delta,
                 modifiers,
                 touch_phase: TouchPhase::Moved,
                 source: ScrollSource::Pointer,
             }));
+
+            // Browser trackpad pinch arrives as ctrl+wheel; keep it prevented so pinching over
+            // the canvas does not zoom the host page. Otherwise prevent only when GPUI consumed
+            // or stopped the scroll, letting unconsumed wheel events scroll the host page or
+            // chain out of an iframe.
+            if mouse_event.ctrl_key() || result.is_none_or(|r| r.default_prevented || !r.propagate)
+            {
+                event.prevent_default();
+            }
         })
     }
 

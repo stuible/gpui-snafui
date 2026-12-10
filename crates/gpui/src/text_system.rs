@@ -234,6 +234,7 @@ impl Drop for MissingGlyphReceiver {
 pub struct TextSystem {
     platform_text_system: Arc<dyn PlatformTextSystem>,
     font_ids_by_font: RwLock<FxHashMap<Font, CachedFont>>,
+    last_resort_font_warnings: Mutex<FxHashSet<String>>,
     font_metrics: RwLock<FxHashMap<FontId, FontMetrics>>,
     raster_bounds: RwLock<FxHashMap<RenderGlyphParams, Bounds<DevicePixels>>>,
     wrapper_pool: Mutex<FxHashMap<FontIdWithSize, Vec<CharWidthCache>>>,
@@ -260,6 +261,7 @@ impl TextSystem {
             font_metrics: RwLock::default(),
             raster_bounds: RwLock::default(),
             font_ids_by_font: RwLock::default(),
+            last_resort_font_warnings: Mutex::default(),
             wrapper_pool: Mutex::default(),
             fallback_font_stack: smallvec![
                 // TODO: Remove this when Linux have implemented setting fallbacks.
@@ -345,12 +347,12 @@ impl TextSystem {
             .next()
     }
 
-    /// Resolves the specified font, falling back to the default font stack if
-    /// the font fails to load.
+    /// Resolves the specified font, falling back to the default font stack and
+    /// then any installed font if the requested font cannot be loaded.
     ///
     /// # Panics
     ///
-    /// Panics if the font and none of the fallbacks can be resolved.
+    /// Panics if the platform has no resolvable fonts.
     pub fn resolve_font(&self, font: &Font) -> FontId {
         if let Some(CachedFont::Direct(font_id) | CachedFont::Fallback(font_id)) =
             self.font_ids_by_font.read().get(font)
@@ -577,7 +579,7 @@ impl TextSystem {
 
     fn resolve_font_uncached(&self, font: &Font) -> FontId {
         let mut font_error = None;
-        let font_id = {
+        let (font_id, used_last_resort) = {
             let mut font_ids = self.font_ids_by_font.upgradable_read();
             if let Some(CachedFont::Direct(font_id) | CachedFont::Fallback(font_id)) =
                 font_ids.get(font)
@@ -611,19 +613,51 @@ impl TextSystem {
             };
 
             if let Some(font_id) = lookup_font(font) {
-                Some(font_id)
+                (Some(font_id), false)
             } else {
-                let font_id = self.fallback_font_stack.iter().find_map(lookup_font);
+                let font_id = self.fallback_font_stack.iter().find_map(&mut lookup_font);
                 if let Some(font_id) = font_id {
                     font_ids.with_upgraded(|font_ids| {
                         font_ids.insert(font.clone(), CachedFont::Fallback(font_id));
                     });
+                    (Some(font_id), false)
+                } else {
+                    let available_fonts = self.all_font_names();
+                    let font_id = available_fonts
+                        .iter()
+                        .find_map(|name| {
+                            let mut candidate = crate::font(name);
+                            candidate.weight = font.weight;
+                            candidate.style = font.style;
+                            candidate.features = font.features.clone();
+                            candidate.fallbacks = font.fallbacks.clone();
+                            lookup_font(&candidate)
+                        })
+                        .or_else(|| {
+                            available_fonts
+                                .iter()
+                                .find_map(|name| lookup_font(&crate::font(name)))
+                        });
+                    if let Some(font_id) = font_id {
+                        font_ids.with_upgraded(|font_ids| {
+                            font_ids.insert(font.clone(), CachedFont::Fallback(font_id));
+                        });
+                    }
+                    let used_last_resort = font_id.is_some();
+                    (font_id, used_last_resort)
                 }
-                font_id
             }
         };
-        if let Some(error) = font_error {
+        if let Some(error) = font_error.filter(|_| !used_last_resort) {
             log::warn!("failed to load font {font:?}: {error:#}");
+        }
+        if used_last_resort
+            && self
+                .last_resort_font_warnings
+                .lock()
+                .insert(font.family.to_string())
+        {
+            log::warn!("font {font:?} is unavailable; using an installed font as a last resort");
         }
         font_id.unwrap_or_else(|| {
             panic!(
@@ -1417,6 +1451,68 @@ pub(crate) mod font_resolution_tests {
     use super::*;
     use crate::{NoopTextSystem, point, size};
 
+    struct FiraOnlyTextSystem;
+
+    impl PlatformTextSystem for FiraOnlyTextSystem {
+        fn add_fonts(&self, _fonts: Vec<Cow<'static, [u8]>>) -> Result<()> {
+            Ok(())
+        }
+
+        fn all_font_names(&self) -> Vec<String> {
+            vec!["Fira Sans".into()]
+        }
+
+        fn font_id(&self, descriptor: &Font) -> Result<FontId> {
+            if descriptor.family.as_ref() == "Fira Sans"
+                && descriptor.weight == FontWeight::default()
+            {
+                Ok(FontId(42))
+            } else {
+                anyhow::bail!("font unavailable")
+            }
+        }
+
+        fn font_metrics(&self, font_id: FontId) -> FontMetrics {
+            NoopTextSystem::new().font_metrics(font_id)
+        }
+
+        fn typographic_bounds(&self, font_id: FontId, glyph_id: GlyphId) -> Result<Bounds<f32>> {
+            NoopTextSystem::new().typographic_bounds(font_id, glyph_id)
+        }
+
+        fn advance(&self, font_id: FontId, glyph_id: GlyphId) -> Result<Size<f32>> {
+            NoopTextSystem::new().advance(font_id, glyph_id)
+        }
+
+        fn glyph_for_char(&self, font_id: FontId, ch: char) -> Option<GlyphId> {
+            NoopTextSystem::new().glyph_for_char(font_id, ch)
+        }
+
+        fn glyph_raster_bounds(&self, params: &RenderGlyphParams) -> Result<Bounds<DevicePixels>> {
+            NoopTextSystem::new().glyph_raster_bounds(params)
+        }
+
+        fn rasterize_glyph(
+            &self,
+            params: &RenderGlyphParams,
+            raster_bounds: Bounds<DevicePixels>,
+        ) -> Result<(Size<DevicePixels>, Vec<u8>)> {
+            NoopTextSystem::new().rasterize_glyph(params, raster_bounds)
+        }
+
+        fn layout_line(&self, text: &str, font_size: Pixels, runs: &[FontRun]) -> LineLayout {
+            NoopTextSystem::new().layout_line(text, font_size, runs)
+        }
+
+        fn recommended_rendering_mode(
+            &self,
+            font_id: FontId,
+            font_size: Pixels,
+        ) -> TextRenderingMode {
+            NoopTextSystem::new().recommended_rendering_mode(font_id, font_size)
+        }
+    }
+
     #[test]
     fn caches_resolved_font_fallbacks() {
         let mut text_system = TextSystem::new(Arc::new(NoopTextSystem::new()));
@@ -1560,6 +1656,15 @@ pub(crate) mod font_resolution_tests {
             1000 + overflow_font.0 as u32
         );
         assert_eq!(platform.font_metrics_calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn resolves_to_an_installed_font_after_the_fallback_stack_fails() {
+        let text_system = TextSystem::new(Arc::new(FiraOnlyTextSystem));
+        let requested = font(".SystemUIFont").bold();
+
+        assert_eq!(text_system.resolve_font(&requested), FontId(42));
+        assert_eq!(text_system.resolve_font(&requested), FontId(42));
     }
 }
 

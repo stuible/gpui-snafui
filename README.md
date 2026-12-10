@@ -1,5 +1,18 @@
 # GPUI
 
+The `snafu` branch of [gpui-snafui](https://github.com/stuible/gpui-snafui) supplies
+GPUI to Snafu. It starts at standalone GPUI `v0.3.0` and carries Snafu's platform
+and input patches. The [previous fork](https://github.com/stuible/snafu-gpui) serves
+existing pins from before the split.
+
+For upgrades, merge the next stable [GPUI tag](https://github.com/zed-industries/gpui/tags)
+into a branch from `snafu`. Review the local changes against the tag and retire a
+patch when upstream covers its behavior. Validate against Snafu with a local Cargo
+path override, including macOS, a Mac-hosted Windows release build and native
+Windows checks, and a WebAssembly build. Publish the reviewed revision on
+`snafu`, then pin it in Snafu and regenerate the dependency notices and patch
+ledger.
+
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](https://github.com/zed-industries/gpui/blob/main/LICENSE-APACHE)
 [![Crates.io](https://img.shields.io/crates/v/gpui.svg)](https://crates.io/crates/gpui)
 [![Downloads](https://img.shields.io/crates/d/gpui.svg)](https://crates.io/crates/gpui)

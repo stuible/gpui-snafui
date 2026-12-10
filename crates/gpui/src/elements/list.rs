@@ -10,8 +10,8 @@
 use crate::{
     Along as _, AnyElement, App, AvailableSpace, Axis, Bounds, ContentMask, DispatchPhase, Edges,
     Element, EntityId, FocusHandle, GlobalElementId, Hitbox, HitboxBehavior, InspectorElementId,
-    Overflow, Pixels, Point, ScrollDelta, ScrollEvent, Size, Style, StyleRefinement, Styled,
-    Window, point, px, size,
+    Overflow, Pixels, Point, ScrollDelta, ScrollEvent, ScrollSource, Size, Style, StyleRefinement,
+    Styled, Window, point, px, size,
 };
 use refineable::Refineable as _;
 use std::{cell::RefCell, collections::VecDeque, ops::Range, rc::Rc};
@@ -856,6 +856,9 @@ impl StateInner {
         scroll_top.item_ix..cursor.start().count + 1
     }
 
+    /// Scrolls the list by `delta` and returns whether the list consumes the wheel, so the
+    /// caller can stop the host page from scrolling too. A delta with no vertical component
+    /// never scrolls the list and returns `false`.
     fn scroll(
         &mut self,
         scroll_top: &ListOffset,
@@ -864,11 +867,15 @@ impl StateInner {
         current_view: EntityId,
         window: &mut Window,
         cx: &mut App,
-    ) {
+    ) -> bool {
+        if delta.y == px(0.) {
+            return false;
+        }
         // Drop scroll events after a reset, since we can't calculate
-        // the new logical scroll top without the item heights
-        if self.reset || delta.y == px(0.) {
-            return;
+        // the new logical scroll top without the item heights. The list may
+        // still be scrollable, so keep the wheel for it rather than let the page scroll.
+        if self.reset {
+            return true;
         }
 
         let padding = self.last_padding.unwrap_or_default();
@@ -906,6 +913,7 @@ impl StateInner {
         }
 
         cx.notify(current_view);
+        scroll_max > px(0.)
     }
 
     fn logical_scroll_top(&self) -> ListOffset {
@@ -1612,14 +1620,17 @@ impl Element for List {
             if phase == DispatchPhase::Bubble && hitbox_id.should_handle_scroll(window) {
                 accumulated_scroll_delta = accumulated_scroll_delta.coalesce(event.delta);
                 let pixel_delta = accumulated_scroll_delta.pixel_delta(px(20.));
-                list_state.0.borrow_mut().scroll(
+                let consumed = list_state.0.borrow_mut().scroll(
                     &scroll_top,
                     height,
                     pixel_delta,
                     current_view,
                     window,
                     cx,
-                )
+                );
+                if consumed && event.source == ScrollSource::Pointer {
+                    window.prevent_default();
+                }
             }
         });
 
@@ -1719,8 +1730,8 @@ mod test {
     use crate::{
         self as gpui, AnyElement, AppContext, Bounds, Context, Element, FollowMode,
         InteractiveElement, IntoElement, ListOffset, ListSizingBehavior, ListState, ParentElement,
-        Pixels, Render, Styled, TestAppContext, VisualTestContext, Window, canvas, div, list,
-        point, px, size,
+        Pixels, PlatformInput, Point, Render, ScrollSource, Styled, TestAppContext,
+        VisualTestContext, Window, canvas, div, list, point, px, size, uniform_list,
     };
 
     #[gpui::test]
@@ -3844,5 +3855,105 @@ mod test {
             .w_full()
             .h_full()
         }
+    }
+
+    fn wheel(delta: Point<Pixels>, source: ScrollSource) -> PlatformInput {
+        PlatformInput::Scroll(ScrollEvent {
+            position: point(px(1.), px(1.)),
+            delta: ScrollDelta::Pixels(delta),
+            source,
+            ..Default::default()
+        })
+    }
+
+    /// Sends `input` to the drawn window and reports whether GPUI consumed it.
+    fn dispatch_consumed(cx: &mut VisualTestContext, input: PlatformInput) -> bool {
+        cx.update(|window, cx| window.dispatch_event(input, cx).default_prevented)
+    }
+
+    /// Draws a 100x60 list of `count` 20px items.
+    fn draw_wheel_list(cx: &mut VisualTestContext, state: &ListState) {
+        let state = state.clone();
+        cx.draw(point(px(0.), px(0.)), size(px(100.), px(60.)), |_, cx| {
+            cx.new(|_| TestListView(state)).into_any_element()
+        });
+    }
+
+    #[gpui::test]
+    fn wheel_over_overflowing_list_is_consumed(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let state = ListState::new(5, crate::ListAlignment::Top, px(10.));
+        draw_wheel_list(cx, &state);
+
+        assert!(dispatch_consumed(
+            cx,
+            wheel(point(px(0.), px(-20.)), ScrollSource::Pointer)
+        ));
+    }
+
+    #[gpui::test]
+    fn wheel_over_fitting_list_is_not_consumed(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let state = ListState::new(2, crate::ListAlignment::Top, px(10.));
+        draw_wheel_list(cx, &state);
+
+        assert!(!dispatch_consumed(
+            cx,
+            wheel(point(px(0.), px(-20.)), ScrollSource::Pointer)
+        ));
+    }
+
+    #[gpui::test]
+    fn horizontal_wheel_over_overflowing_list_is_not_consumed(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let state = ListState::new(5, crate::ListAlignment::Top, px(10.));
+        draw_wheel_list(cx, &state);
+
+        assert!(!dispatch_consumed(
+            cx,
+            wheel(point(px(-20.), px(0.)), ScrollSource::Pointer)
+        ));
+    }
+
+    #[gpui::test]
+    fn wheel_over_reset_list_is_consumed_until_it_is_remeasured(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let state = ListState::new(5, crate::ListAlignment::Top, px(10.));
+        draw_wheel_list(cx, &state);
+
+        // Item heights are unknown until the next paint, so the list keeps the wheel.
+        state.reset(5);
+        assert!(dispatch_consumed(
+            cx,
+            wheel(point(px(0.), px(-20.)), ScrollSource::Pointer)
+        ));
+    }
+
+    #[gpui::test]
+    fn wheel_over_overflowing_uniform_list_is_consumed(cx: &mut TestAppContext) {
+        struct UniformListView;
+        impl Render for UniformListView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                uniform_list("items", 10, |range, _, _| {
+                    range
+                        .map(|ix| div().id(ix).h(px(20.)).w_full())
+                        .collect::<Vec<_>>()
+                })
+                .w_full()
+                .h_full()
+            }
+        }
+
+        let cx = cx.add_empty_window();
+        // Scroll listeners register against the rendering view, so draw it as one.
+        let view = cx.new(|_| UniformListView);
+        cx.draw(point(px(0.), px(0.)), size(px(100.), px(60.)), |_, _| {
+            view.into_any_element()
+        });
+
+        assert!(dispatch_consumed(
+            cx,
+            wheel(point(px(0.), px(-20.)), ScrollSource::Pointer)
+        ));
     }
 }
