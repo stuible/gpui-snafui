@@ -32,6 +32,13 @@ keep this routine.
 
    Keep Snafu's hooks. Where upstream now covers a patch, resolve to upstream's behaviour
    and note the retired patch in the merge message.
+
+   **At the next upgrade only (owner decision, December 10, 2026):** `v0.3.0` carries
+   Snafu's patches as one squashed commit. Instead of merging, rebuild them on the new tag
+   as one commit per area (GPUI core, macOS, Windows, web), each saying what it changes and
+   why, and drop what upstream now covers. Then merge `snafu` into the result with
+   `git merge -s ours snafu` so `snafu` still fast-forwards and every earlier pin stays
+   reachable. Upgrades after that merge as above.
 3. **Build Snafu against the checkout.** Add a temporary
    `[patch."https://github.com/stuible/gpui-snafui"]` section to Snafu's `Cargo.toml` that
    points each GPUI crate at this checkout, then run `cargo check --all-targets` on macOS,
