@@ -1,17 +1,70 @@
-# GPUI
+# gpui-snafui: GPUI for Snafu
 
-The `snafu` branch of [gpui-snafui](https://github.com/stuible/gpui-snafui) supplies
-GPUI to Snafu. It starts at standalone GPUI `v0.3.0` and carries Snafu's platform
-and input patches. The [previous fork](https://github.com/stuible/snafu-gpui) serves
-existing pins from before the split.
+This fork of [standalone GPUI](https://github.com/zed-industries/gpui) exists only to supply
+GPUI to [Snafu](https://github.com/stuible/image-snafu-rust). Its branches:
 
-For upgrades, merge the next stable [GPUI tag](https://github.com/zed-industries/gpui/tags)
-into a branch from `snafu`. Review the local changes against the tag and retire a
-patch when upstream covers its behavior. Validate against Snafu with a local Cargo
-path override, including macOS, a Mac-hosted Windows release build and native
-Windows checks, and a WebAssembly build. Publish the reviewed revision on
-`snafu`, then pin it in Snafu and regenerate the dependency notices and patch
-ledger.
+- **`snafu`** (default): a stable GPUI tag plus Snafu's patches. Snafu pins one commit of it
+  in `Cargo.toml`, and every pinned commit is also tagged `snafu-v<GPUI version>`.
+- **`main`**: an untouched mirror of upstream `main`. Never commit to it; update it with
+  `gh repo sync stuible/gpui-snafui --branch main`.
+
+Current base: GPUI `v0.3.0`; pinned tag `snafu-v0.3.0`. `git diff v0.3.0 snafu` shows
+Snafu's changes, and Snafu's `third_party/gpui/SNAFU_GPUI.md` explains each one. The
+[previous fork](https://github.com/stuible/snafu-gpui), built on the Zed repository, is
+archived and serves only pins from before December 10, 2026.
+
+## Upgrading to a newer GPUI release
+
+Snafu aims to ship the latest stable GPUI in every production store release. Upgrade at the
+start of a release cycle, so a beta round can catch behaviour changes; small, frequent jumps
+keep this routine.
+
+1. **Pick the release.** Use the newest version tag in `zed-industries/gpui`
+   (`git ls-remote --tags https://github.com/zed-industries/gpui`), never `main`.
+2. **Merge in an isolated worktree.** With `upstream` pointing at zed-industries/gpui,
+   branch from `origin/snafu` and merge the exact tag:
+
+   ```sh
+   git fetch upstream tag vX.Y.Z
+   git switch -c upgrade/vX.Y.Z origin/snafu
+   git merge --no-ff vX.Y.Z
+   ```
+
+   Keep Snafu's hooks. Where upstream now covers a patch, resolve to upstream's behaviour
+   and note the retired patch in the merge message.
+3. **Build Snafu against the checkout.** Add a temporary
+   `[patch."https://github.com/stuible/gpui-snafui"]` section to Snafu's `Cargo.toml` that
+   points each GPUI crate at this checkout, then run `cargo check --all-targets` on macOS,
+   `cargo xwin check --target x86_64-pc-windows-msvc --all-targets` for Windows, and
+   `cargo check --target wasm32-unknown-unknown --bin image-snafu` for the web.
+4. **Adapt Snafu** to API changes, and look for behaviour changes that still compile. Earlier
+   jumps changed the test scheduler, closed-window handling, key bindings, asynchronous
+   window creation, and how quads are split for painting.
+5. **Publish and pin after validation.** Fast-forward `snafu` to the reviewed branch, tag
+   the commit, and push both. Never force-push: Snafu's earlier builds pin old commits.
+
+   ```sh
+   git push origin HEAD:snafu
+   git tag snafu-vX.Y.Z HEAD && git push origin snafu-vX.Y.Z
+   ```
+
+6. **Refresh Snafu's records.** Re-pin every GPUI crate in Snafu's `Cargo.toml` to the tagged
+   commit, update `third_party/gpui/SNAFU_GPUI.md` (base, pin and the patch list), and run
+   `python3 scripts/rust_notices.py`.
+7. **Verify in Snafu** with `python3 scripts/verify.py`, then launch the app on macOS and
+   install a Windows QA package. Check the native caption, its buttons and dragging, menus,
+   the brush and eyedropper cursors, opening files and drops, Help, rendering, and the web
+   demo's scrolling and text.
+
+## Notes
+
+- Snafu enables `gpui_platform`'s `font-kit` (macOS draws no text without it) and
+  `runtime_shaders` (no Metal toolchain or fxc needed at build time, so Windows releases
+  cross-build on macOS), and turns off the default `windows-manifest` because Snafu embeds
+  its own.
+- GitHub Actions are disabled on this fork; Snafu's checks validate it.
+
+The rest of this README is upstream's.
 
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](https://github.com/zed-industries/gpui/blob/main/LICENSE-APACHE)
 [![Crates.io](https://img.shields.io/crates/v/gpui.svg)](https://crates.io/crates/gpui)
