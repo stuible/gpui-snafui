@@ -8,12 +8,12 @@ use anyhow::Result;
 use block2::RcBlock;
 use dispatch2::DispatchQueue;
 use gpui::{
-    AnyWindowHandle, BackgroundExecutor, Bounds, Capslock, CursorStyle, ExternalDragPayload,
-    ExternalPaths, FileDropEvent, ForegroundExecutor, FrameRequestSource, KeyDownEvent,
-    KeybindingKeystroke, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Pixels, PlatformAtlas, PlatformDisplay, PlatformFrameSignal,
-    PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton, PromptLevel,
-    RequestFrameOptions, SharedString, Size, SystemWindowTab, WindowAppearance,
+    AnyWindowHandle, BackgroundExecutor, Bounds, Capslock, CursorStyle, CustomCursor,
+    ExternalDragPayload, ExternalPaths, FileDropEvent, ForegroundExecutor, FrameRequestSource,
+    KeyDownEvent, KeybindingKeystroke, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, PlatformAtlas, PlatformDisplay,
+    PlatformFrameSignal, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton,
+    PromptLevel, RequestFrameOptions, SharedString, Size, SystemWindowTab, WindowAppearance,
     WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowKind, WindowParams,
     WindowVisibility, point, px, size,
 };
@@ -34,15 +34,11 @@ use objc2::{
     runtime::{AnyClass, AnyObject, AnyProtocol, Bool, ClassBuilder, ProtocolObject, Sel},
     sel,
 };
-#[expect(
-    deprecated,
-    reason = "File-drop decoding expects a property-list array of paths; replacing NSFilenamesPboardType requires migrating both registration and decoding to file URLs"
-)]
-use objc2_app_kit::NSFilenamesPboardType;
 use objc2_app_kit::{
     NSAlert, NSAlertStyle, NSAppearance, NSAutoresizingMaskOptions, NSBackingStoreType, NSBeep,
     NSButton, NSColor, NSDragOperation, NSDraggingContext, NSDraggingImageComponent,
     NSDraggingImageComponentIconKey, NSDraggingItem, NSEventModifierFlags, NSEventType,
+    NSPasteboard, NSPasteboardTypeFileURL, NSPasteboardURLReadingFileURLsOnlyKey,
     NSPasteboardWriting, NSRequestUserAttentionType, NSScreen, NSTrackingArea,
     NSTrackingAreaOptions, NSView, NSViewLayerContentsRedrawPolicy, NSVisualEffectBlendingMode,
     NSVisualEffectMaterial, NSVisualEffectState, NSWindow, NSWindowAnimationBehavior,
@@ -51,15 +47,15 @@ use objc2_app_kit::{
 };
 use objc2_core_graphics::CGColor;
 use objc2_foundation::{
-    NSArray, NSInteger, NSNotFound, NSOperatingSystemVersion, NSPoint, NSProcessInfo, NSRect,
-    NSRunLoop, NSRunLoopCommonModes, NSSize, NSString, NSUInteger, NSURL,
+    NSArray, NSDictionary, NSInteger, NSNotFound, NSOperatingSystemVersion, NSPoint, NSProcessInfo,
+    NSRect, NSRunLoop, NSRunLoopCommonModes, NSSize, NSString, NSUInteger, NSURL,
 };
 use objc2_uniform_type_identifiers::{UTType, UTTypeData, UTTypeFolder};
 use parking_lot::Mutex;
 use raw_window_handle as rwh;
 use smallvec::SmallVec;
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     ffi::{CStr, CString, c_void},
     mem,
     ops::Range,
@@ -274,6 +270,19 @@ unsafe fn build_classes() {
             );
             native_views::add_view_methods(&mut decl);
             crate::quick_look::add_view_methods(&mut decl);
+
+            decl.add_method(
+                sel!(accessibilityChildren),
+                accessibility_children as extern "C" fn(_, Sel) -> *mut AnyObject,
+            );
+            decl.add_method(
+                sel!(accessibilityFocusedUIElement),
+                accessibility_focused_ui_element as extern "C" fn(_, Sel) -> *mut AnyObject,
+            );
+            decl.add_method(
+                sel!(accessibilityHitTest:),
+                accessibility_hit_test as extern "C" fn(_, Sel, NSPoint) -> *mut AnyObject,
+            );
             decl.register()
         };
         BLURRED_VIEW_CLASS = {
@@ -382,6 +391,73 @@ pub(crate) fn convert_mouse_position(position: NSPoint, window_height: Pixels) -
 /// This function is not thread safe. Callers must ensure this is called on the AppKit main
 /// thread because it reads the active AppKit window and updates GPUI window state associated
 /// with Objective-C objects.
+/// The GPUI window that owns the pointer: the key window, else the main window.
+///
+/// # Safety
+/// The caller guarantees AppKit main-thread access.
+unsafe fn active_gpui_window() -> Option<*mut AnyObject> {
+    unsafe {
+        let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+        let key_window: *mut AnyObject = msg_send![app, keyWindow];
+        let main_window: *mut AnyObject = msg_send![app, mainWindow];
+        if !key_window.is_null() && is_gpui_window(key_window) {
+            Some(key_window)
+        } else if !main_window.is_null() && is_gpui_window(main_window) {
+            Some(main_window)
+        } else {
+            None
+        }
+    }
+}
+
+/// Show a native image cursor in the active window (Snafu). An unchanged cursor is not
+/// rebuilt; an undecodable image falls back to the arrow.
+pub(crate) unsafe fn set_active_window_custom_cursor(cursor: &CustomCursor) {
+    // SAFETY: The caller guarantees AppKit main-thread access; `active_gpui_window` only
+    // returns windows carrying our WINDOW_STATE_IVAR. The window state owns the cursor.
+    unsafe {
+        let Some(active_window) = active_gpui_window() else {
+            return;
+        };
+        let window_state = get_window_state(&*active_window);
+        let mut window_state = window_state.lock();
+        if window_state.custom_cursor.as_ref().map(|(id, _)| *id) == Some(cursor.id()) {
+            return;
+        }
+        let png = cursor.png_data();
+        let data: *mut AnyObject = msg_send![class!(NSData), dataWithBytes: png.as_ptr().cast::<c_void>(), length: png.len()];
+        let image: *mut AnyObject = msg_send![class!(NSImage), alloc];
+        let image: *mut AnyObject = msg_send![image, initWithData: data];
+        let native_cursor = if image.is_null() {
+            None
+        } else {
+            let logical = cursor.size();
+            let _: () = msg_send![image, setSize: NSSize::new(
+                f64::from(f32::from(logical.width)),
+                f64::from(f32::from(logical.height)),
+            )];
+            let hotspot = cursor.hotspot();
+            let hotspot = NSPoint::new(
+                f64::from(f32::from(hotspot.x)),
+                f64::from(f32::from(hotspot.y)),
+            );
+            let allocated: *mut AnyObject = msg_send![class!(NSCursor), alloc];
+            let native: *mut AnyObject =
+                msg_send![allocated, initWithImage: image, hotSpot: hotspot];
+            let _: () = msg_send![image, release];
+            Retained::from_raw(native)
+        };
+        window_state.custom_cursor = native_cursor.map(|native| (cursor.id(), native));
+        if window_state.custom_cursor.is_none() {
+            window_state.cursor_style = CursorStyle::Arrow;
+        }
+        let _: () = msg_send![
+            window_state.native_window,
+            invalidateCursorRectsForView: window_state.native_view.as_ptr()
+        ];
+    }
+}
+
 pub(crate) unsafe fn set_active_window_cursor_style(style: CursorStyle) {
     // SAFETY: The caller guarantees AppKit main-thread access. `is_gpui_window` ensures the
     // window has our WINDOW_STATE_IVAR before reading it.
@@ -403,7 +479,8 @@ pub(crate) unsafe fn set_active_window_cursor_style(style: CursorStyle) {
 
         let window_state = get_window_state(&*active_window);
         let mut window_state = window_state.lock();
-        if window_state.cursor_style != style {
+        let had_custom = window_state.custom_cursor.take().is_some();
+        if window_state.cursor_style != style || had_custom {
             window_state.cursor_style = style;
             let _: () = msg_send![
                 window_state.native_window,
@@ -666,6 +743,9 @@ struct MacWindowState {
     blurred_view: Option<*mut AnyObject>,
     background_appearance: WindowBackgroundAppearance,
     cursor_style: CursorStyle,
+    /// A native image cursor shown instead of `cursor_style` (Snafu): its identity and
+    /// the retained NSCursor.
+    custom_cursor: Option<(u64, Retained<AnyObject>)>,
     cursor_visible: Arc<AtomicBool>,
     frame_source: FrameSource,
     renderer: renderer::Renderer,
@@ -695,6 +775,8 @@ struct MacWindowState {
     keystroke_for_do_command: Option<Keystroke>,
     do_command_handled: Option<bool>,
     external_files_dragged: bool,
+    /// Snafu: the drag pasteboard while a `performDragOperation:` Submit is dispatched.
+    native_drag_context: NativeDragContextSlot,
     // Whether the next left-mouse click is also the focusing click.
     first_mouse: bool,
     // When true, the whole content view is reported as app-owned titlebar content via
@@ -712,7 +794,11 @@ struct MacWindowState {
     toggle_tab_bar_callback: Option<Box<dyn FnMut()>>,
     activated_least_once: bool,
     closed: Arc<AtomicBool>,
-    accesskit_adapter: Option<accesskit_macos::SubclassingAdapter>,
+    // Kept behind an `Rc<RefCell<_>>` so the `GPUIView` accessibility methods can clone it
+    // out and release the window state lock before calling into AccessKit. AppKit may
+    // query accessibility while the lock is already held further up the stack, and
+    // raising AccessKit events can synchronously trigger more queries.
+    accesskit: Option<Rc<RefCell<AccessKitState>>>,
     // The parent window if this window is a sheet (Dialog kind)
     sheet_parent: Option<*mut AnyObject>,
     native_views: native_views::NativeViews,
@@ -1122,14 +1208,9 @@ impl MacWindow {
                 screen: target_screen.as_deref()
             ];
             assert!(!native_window.is_null());
-            #[expect(
-                deprecated,
-                reason = "File-drop decoding expects a property-list array of paths; replacing NSFilenamesPboardType requires migrating both registration and decoding to file URLs"
-            )]
             let () = msg_send![
                 native_window,
-                registerForDraggedTypes:
-                    &*NSArray::from_slice(&[NSFilenamesPboardType])
+                registerForDraggedTypes: &*dragged_types()
             ];
             let () = msg_send![
                 native_window,
@@ -1183,6 +1264,7 @@ impl MacWindow {
                     blurred_view: None,
                     background_appearance: WindowBackgroundAppearance::Opaque,
                     cursor_style: CursorStyle::Arrow,
+                    custom_cursor: None,
                     cursor_visible,
                     frame_source,
                     renderer,
@@ -1214,6 +1296,7 @@ impl MacWindow {
                     keystroke_for_do_command: None,
                     do_command_handled: None,
                     external_files_dragged: false,
+                    native_drag_context: NativeDragContextSlot::default(),
                     first_mouse: false,
                     app_owns_titlebar_drag,
                     fullscreen_restore_bounds: Bounds::default(),
@@ -1226,7 +1309,7 @@ impl MacWindow {
                     toggle_tab_bar_callback: None,
                     activated_least_once: false,
                     closed: Arc::new(AtomicBool::new(false)),
-                    accesskit_adapter: None,
+                    accesskit: None,
                     sheet_parent: None,
                     native_views: native_views::NativeViews::default(),
                 })
@@ -1465,15 +1548,10 @@ impl MacWindow {
 impl Drop for MacWindow {
     fn drop(&mut self) {
         let mut this = self.0.lock();
-        // `accesskit_macos::SubclassingAdapter::for_window` strong-retains the
-        // window's content view, and that content view keeps the `GPUIView` it
-        // hosts alive. Together with the `Rc<Mutex<MacWindowState>>` parked in
-        // both views' `windowState` ivar, that forms
-        // `MacWindowState -> adapter -> content view -> GPUIView -> MacWindowState`,
-        // a cycle the delegate/`frame_source` teardown below cannot break. Drop
-        // the adapter here so the native view, its `CAMetalLayer` and the
-        // renderer's command queue are actually released with the window.
-        drop(this.accesskit_adapter.take());
+        // The `GPUIView` (and with it this state) can outlive the GPUI window until AppKit
+        // finishes closing it. Accessibility queries arriving in the meantime fall back to
+        // `NSView`'s defaults instead of serving a tree for a window GPUI no longer updates.
+        this.accesskit.take();
         this.renderer.destroy();
         let window = this.native_window;
         let sheet_parent = this.sheet_parent.take();
@@ -2186,7 +2264,17 @@ impl PlatformWindow for MacWindow {
         self.0.as_ref().lock().close_callback = Some(callback);
     }
 
-    fn on_hit_test_window_control(&self, _callback: Box<dyn FnMut() -> Option<WindowControlArea>>) {
+    fn native_drag_pasteboard(&self) -> Option<gpui::MacNativeDragPasteboard> {
+        // Clone the slot first so the window-state lock isn't held while the pasteboard
+        // is retained.
+        let slot = self.0.lock().native_drag_context.clone();
+        slot.get()
+    }
+
+    fn on_hit_test_window_control(
+        &self,
+        _callback: Box<dyn FnMut(Point<Pixels>) -> Option<WindowControlArea>>,
+    ) {
     }
 
     fn on_appearance_changed(&self, callback: Box<dyn FnMut()>) {
@@ -2612,23 +2700,38 @@ impl PlatformWindow for MacWindow {
         };
         let action_handler = A11yActionHandler(callbacks.action);
 
+        // The window may already be key (it is ordered front before GPUI connects accessibility).
+        // AccessKit reports no focused element while it believes the view is unfocused, and only
+        // learns otherwise from the next key-status change, so start it with the real state.
+        let is_focused = native_views::gpui_view_is_focused(&lock);
+        // `GPUIView` implements the `NSView` accessibility methods itself and forwards them to
+        // this adapter. `accesskit_macos::SubclassingAdapter` is not used because restoring the
+        // view's class when it is dropped corrupts the KVO isa-swizzling AppKit's Touch Bar
+        // support has applied to the view, making AppKit throw while the window closes.
         let adapter = unsafe {
-            accesskit_macos::SubclassingAdapter::for_window(
-                lock.native_window as *mut c_void,
-                activation_handler,
+            accesskit_macos::Adapter::new(
+                lock.native_view.as_ptr().cast(),
+                is_focused,
                 action_handler,
             )
         };
 
-        lock.accesskit_adapter = Some(adapter);
+        lock.accesskit = Some(Rc::new(RefCell::new(AccessKitState {
+            adapter,
+            activation_handler,
+        })));
     }
 
     fn a11y_tree_update(&self, tree_update: accesskit::TreeUpdate) {
-        let events = {
-            let mut lock = self.0.lock();
-            lock.accesskit_adapter
-                .as_mut()
-                .and_then(|adapter| adapter.update_if_active(|| tree_update))
+        let Some(accesskit) = self.0.lock().accesskit.clone() else {
+            return;
+        };
+        let events = match accesskit.try_borrow_mut() {
+            Ok(mut accesskit) => accesskit.adapter.update_if_active(|| tree_update),
+            Err(_) => {
+                log::error!("dropped accessibility tree update during an accessibility query");
+                None
+            }
         };
         if let Some(events) = events {
             events.raise();
@@ -2638,6 +2741,11 @@ impl PlatformWindow for MacWindow {
     fn a11y_update_window_bounds(&self) {
         // macOS handles window bounds tracking automatically via NSAccessibility.
     }
+}
+
+struct AccessKitState {
+    adapter: accesskit_macos::Adapter,
+    activation_handler: A11yActivationHandler,
 }
 
 struct A11yActivationHandler {
@@ -2799,6 +2907,57 @@ extern "C" fn dealloc_view(this: &AnyObject, _: Sel) {
     }
 }
 
+/// Runs `f` with the view's AccessKit state, or returns `None` when accessibility is disabled,
+/// not initialized yet, or already torn down. Also returns `None` instead of deadlocking or
+/// panicking when the query arrives while GPUI holds the window state lock or from within
+/// AccessKit itself.
+fn with_accesskit_state<R>(
+    view: &AnyObject,
+    f: impl FnOnce(&mut AccessKitState) -> R,
+) -> Option<R> {
+    let window_state = unsafe { get_window_state(view) };
+    let accesskit = window_state.try_lock()?.accesskit.clone()?;
+    let mut accesskit = accesskit.try_borrow_mut().ok()?;
+    Some(f(&mut accesskit))
+}
+
+extern "C" fn accessibility_children(this: &AnyObject, _: Sel) -> *mut AnyObject {
+    with_accesskit_state(this, |state| {
+        state
+            .adapter
+            .view_children(&mut state.activation_handler)
+            .cast::<AnyObject>()
+    })
+    .unwrap_or_else(|| unsafe { msg_send![super(this, class!(NSView)), accessibilityChildren] })
+}
+
+extern "C" fn accessibility_focused_ui_element(this: &AnyObject, _: Sel) -> *mut AnyObject {
+    with_accesskit_state(this, |state| {
+        state
+            .adapter
+            .focus(&mut state.activation_handler)
+            .cast::<AnyObject>()
+    })
+    .unwrap_or_else(|| unsafe {
+        msg_send![super(this, class!(NSView)), accessibilityFocusedUIElement]
+    })
+}
+
+extern "C" fn accessibility_hit_test(this: &AnyObject, _: Sel, point: NSPoint) -> *mut AnyObject {
+    with_accesskit_state(this, |state| {
+        state
+            .adapter
+            .hit_test(
+                accesskit_macos::NSPoint::new(point.x, point.y),
+                &mut state.activation_handler,
+            )
+            .cast::<AnyObject>()
+    })
+    .unwrap_or_else(|| unsafe {
+        msg_send![super(this, class!(NSView)), accessibilityHitTest: point]
+    })
+}
+
 fn add_mouse_tracking_area(native_view: &NSView) {
     let options = NSTrackingAreaOptions::MouseEnteredAndExited
         | NSTrackingAreaOptions::MouseMoved
@@ -2828,6 +2987,7 @@ pub(crate) unsafe fn native_cursor(style: CursorStyle) -> *mut AnyObject {
     // SAFETY: Each selector is an `NSCursor` class method returning a cursor.
     unsafe {
         match style {
+            CursorStyle::None => transparent_cursor(),
             CursorStyle::Arrow => msg_send![class!(NSCursor), arrowCursor],
             CursorStyle::IBeam => msg_send![class!(NSCursor), IBeamCursor],
             CursorStyle::Crosshair => msg_send![class!(NSCursor), crosshairCursor],
@@ -2873,19 +3033,45 @@ extern "C" fn reset_cursor_rects(this: &AnyObject, _: Sel) {
         let _: () = msg_send![super(this, class!(NSView)), resetCursorRects];
 
         let window_state = get_window_state(this);
-        let cursor_style = {
+        let (cursor_style, custom_cursor) = {
             let lock = window_state.lock();
             if native_views::native_view_sets_cursor(&lock) {
                 return;
             }
-            lock.cursor_style
+            (
+                lock.cursor_style,
+                lock.custom_cursor
+                    .as_ref()
+                    .map(|(_, cursor)| cursor.clone()),
+            )
         };
 
-        let cursor = native_cursor(cursor_style);
+        let cursor = custom_cursor.as_ref().map_or_else(
+            || native_cursor(cursor_style),
+            |cursor| Retained::as_ptr(cursor).cast_mut(),
+        );
 
         let bounds: NSRect = msg_send![this, bounds];
         let _: () = msg_send![this, addCursorRect: bounds, cursor: cursor];
     }
+}
+
+/// A shared fully transparent cursor for `CursorStyle::None` (Snafu): hiding through the
+/// cursor rect keeps AppKit's cursor stack balanced, unlike NSCursor hide/unhide.
+///
+/// # Safety
+/// The caller guarantees AppKit main-thread access.
+unsafe fn transparent_cursor() -> *mut AnyObject {
+    static CURSOR: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CURSOR.get_or_init(|| unsafe {
+        let image: *mut AnyObject = msg_send![class!(NSImage), alloc];
+        let image: *mut AnyObject = msg_send![image, initWithSize: NSSize::new(16., 16.)];
+        let allocated: *mut AnyObject = msg_send![class!(NSCursor), alloc];
+        let cursor: *mut AnyObject =
+            msg_send![allocated, initWithImage: image, hotSpot: NSPoint::new(0., 0.)];
+        let _: () = msg_send![image, release];
+        cursor as usize
+    }) as *mut AnyObject
 }
 
 extern "C" fn handle_key_equivalent(
@@ -3562,13 +3748,20 @@ extern "C" fn window_did_change_key_status(this: &AnyObject, selector: Sel, _: *
     let executor = lock.foreground_executor.clone();
     drop(lock);
 
-    let a11y_events = {
-        let mut lock = window_state.lock();
-        let is_focused = is_active && native_views::gpui_view_is_focused(&lock);
-        lock.accesskit_adapter
-            .as_mut()
-            .and_then(|adapter| adapter.update_view_focus_state(is_focused))
+    let (accesskit, is_focused) = {
+        let lock = window_state.lock();
+        (
+            lock.accesskit.clone(),
+            is_active && native_views::gpui_view_is_focused(&lock),
+        )
     };
+    let a11y_events = accesskit.and_then(|accesskit| match accesskit.try_borrow_mut() {
+        Ok(mut accesskit) => accesskit.adapter.update_view_focus_state(is_focused),
+        Err(_) => {
+            log::error!("dropped accessibility focus change during an accessibility query");
+            None
+        }
+    });
     if let Some(events) = a11y_events {
         events.raise();
     }
@@ -4095,31 +4288,156 @@ extern "C" fn perform_drag_operation(
     dragging_info: *mut AnyObject,
 ) -> Bool {
     let window_state = unsafe { get_window_state(this) };
+    perform_drag_operation_impl(window_state, dragging_info).to_objc()
+}
+
+/// Dispatches Submit with this window's drag pasteboard installed (Snafu). A plain Rust
+/// frame, so the slot guard restores the previous value even if a handler unwinds.
+fn perform_drag_operation_impl(
+    window_state: Rc<Mutex<MacWindowState>>,
+    dragging_info: *mut AnyObject,
+) -> bool {
     let position = drag_event_position(&window_state, dragging_info);
-    send_file_drop_event(window_state, FileDropEvent::Submit { position }).to_objc()
+    let context = unsafe { native_drag_pasteboard_from_info(dragging_info) };
+    let slot = window_state.lock().native_drag_context.clone();
+    let _guard = slot.install(context);
+    send_file_drop_event(window_state, FileDropEvent::Submit { position })
+}
+
+/// Retains the drag operation's pasteboard for the Submit dispatch. A retain conveys
+/// memory ownership only, not stable contents or continuing permission to read.
+unsafe fn native_drag_pasteboard_from_info(
+    dragging_info: *mut AnyObject,
+) -> Option<gpui::MacNativeDragPasteboard> {
+    let pasteboard: *mut AnyObject = unsafe { msg_send![dragging_info, draggingPasteboard] };
+    (!pasteboard.is_null()).then(|| unsafe {
+        gpui::MacNativeDragPasteboard::retain(pasteboard.cast(), crate::OBJC_OBJECT_OPS)
+    })
+}
+
+/// The per-window drag pasteboard during a Submit dispatch (Snafu). Installing saves
+/// the previous value and the guard restores it, so a nested dispatch sees only its own
+/// context and nothing stale outlives a dispatch, whether it completed or unwound.
+#[derive(Clone, Default)]
+struct NativeDragContextSlot(Rc<RefCell<Option<gpui::MacNativeDragPasteboard>>>);
+
+impl NativeDragContextSlot {
+    fn get(&self) -> Option<gpui::MacNativeDragPasteboard> {
+        self.0.borrow().clone()
+    }
+
+    fn install(&self, context: Option<gpui::MacNativeDragPasteboard>) -> NativeDragContextGuard {
+        let previous = self.0.replace(context);
+        NativeDragContextGuard {
+            slot: self.0.clone(),
+            previous,
+        }
+    }
+}
+
+struct NativeDragContextGuard {
+    slot: Rc<RefCell<Option<gpui::MacNativeDragPasteboard>>>,
+    previous: Option<gpui::MacNativeDragPasteboard>,
+}
+
+impl Drop for NativeDragContextGuard {
+    fn drop(&mut self) {
+        *self.slot.borrow_mut() = self.previous.take();
+    }
 }
 
 fn external_paths_from_event(dragging_info: *mut AnyObject) -> Option<ExternalPaths> {
-    let mut paths = SmallVec::new();
     let pasteboard: *mut AnyObject = unsafe { msg_send![dragging_info, draggingPasteboard] };
     if pasteboard.is_null() {
         return None;
     }
-    #[expect(
-        deprecated,
-        reason = "File-drop decoding expects a property-list array of paths; replacing NSFilenamesPboardType requires migrating both registration and decoding to file URLs"
-    )]
-    let filenames: *mut NSArray<NSString> =
-        unsafe { msg_send![pasteboard, propertyListForType: NSFilenamesPboardType] };
-    let filenames = unsafe { filenames.as_ref() }?;
-    for file in filenames {
-        let path = unsafe {
-            let f = file.UTF8String();
-            CStr::from_ptr(f).to_string_lossy().into_owned()
-        };
-        paths.push(PathBuf::from(path))
+    external_paths_from_pasteboard(pasteboard)
+}
+
+/// The drag's paths from its board: every file URL the board carries, read with the
+/// file-URL-only option, so web URLs and promise-only representations are not paths. A
+/// board with no file URL is admitted only when it is a genuine file promise
+/// (NSFilePromiseReceiver can read it), as an empty path list: the drop's original is
+/// received during Submit, where the app has the board. Any other board, such as a web URL
+/// or text, is not admitted, and neither is one whose file URL cannot be converted to a path.
+fn external_paths_from_pasteboard(pasteboard: *mut AnyObject) -> Option<ExternalPaths> {
+    let paths = file_url_paths(pasteboard)?;
+    if paths.is_empty() {
+        return board_has_file_promise(pasteboard).then(ExternalPaths::default);
     }
-    Some(ExternalPaths(paths))
+    Some(ExternalPaths(SmallVec::from_vec(paths)))
+}
+
+/// The board's file URLs as filesystem paths, from the NSURL objects AppKit returns. Each
+/// path copies the URL's native filesystem representation without lossy string conversion
+/// or a second URL decode, preserving literal `%2F` and `%20` text. Foundation normalizes
+/// Unicode; URLs whose bytes AppKit cannot reconstruct are rejected below. A board with
+/// no file URL yields an empty list.
+///
+/// Failure policy: when any file URL cannot be converted (for example a path beyond the
+/// system path limit), this returns `None` for the whole board. Returning the remaining
+/// paths would admit a subset of the drop without telling the user, so the drop is rejected.
+fn file_url_paths(pasteboard: *mut AnyObject) -> Option<Vec<PathBuf>> {
+    if pasteboard.is_null() {
+        return None;
+    }
+    // SAFETY: AppKit's drag board is an NSPasteboard, and the null case returned above.
+    // The reference is used only for the synchronous read below, while the board is live.
+    let pasteboard = unsafe { &*pasteboard.cast::<NSPasteboard>() };
+    let classes = NSArray::<AnyClass>::from_slice(&[class!(NSURL)]);
+    // SAFETY: `numberWithBool:` is NSNumber's class factory and returns a valid autoreleased object.
+    let number: Retained<AnyObject> =
+        unsafe { msg_send![class!(NSNumber), numberWithBool: Bool::YES] };
+    // SAFETY: AppKit's exported option key is valid while the framework is loaded.
+    let file_urls_only = unsafe { NSPasteboardURLReadingFileURLsOnlyKey };
+    let options = NSDictionary::<NSString, AnyObject>::from_slices(&[file_urls_only], &[&*number]);
+    // SAFETY: the board is live on this thread for the call; the class array and options are
+    // valid arguments, and the returned array is retained by the `Option<Retained<_>>`.
+    let Some(found) =
+        (unsafe { pasteboard.readObjectsForClasses_options(&classes, Some(&options)) })
+    else {
+        return Some(Vec::new());
+    };
+    found
+        .iter()
+        .map(|object| object.downcast_ref::<NSURL>()?.to_file_path())
+        .collect()
+}
+
+/// Whether the board holds a file promise that NSFilePromiseReceiver can read. A web URL
+/// or text board is not a promise, so it reads as false here.
+fn board_has_file_promise(pasteboard: *mut AnyObject) -> bool {
+    let Some(receiver) = AnyClass::get(c"NSFilePromiseReceiver") else {
+        return false;
+    };
+    let classes = NSArray::<AnyClass>::from_slice(&[receiver]);
+    // SAFETY: the board is the live drag pasteboard for this event; the class array and the
+    // nil options are valid arguments to AppKit's can-read query.
+    unsafe {
+        msg_send![
+            pasteboard,
+            canReadObjectForClasses: &*classes,
+            options: std::ptr::null::<AnyObject>()
+        ]
+    }
+}
+
+/// The types the window registers for: file URLs (`public.file-url`), which path drags carry,
+/// plus the promised-file types NSFilePromiseReceiver reads, so a promise-only drag such as
+/// Safari's image drag reaches the drag destination.
+fn dragged_types() -> Retained<NSArray<NSString>> {
+    let readable: Option<Retained<NSArray<NSString>>> = AnyClass::get(c"NSFilePromiseReceiver")
+        .map(|receiver| unsafe { msg_send![receiver, readableDraggedTypes] });
+    // SAFETY: AppKit's exported pasteboard-type constant is valid while the framework is loaded.
+    let mut types = vec![unsafe { NSPasteboardTypeFileURL }.retain()];
+    if let Some(readable) = &readable {
+        for kind in readable.iter() {
+            if !types.contains(&kind) {
+                types.push(kind);
+            }
+        }
+    }
+    NSArray::from_retained_slice(&types)
 }
 
 extern "C" fn conclude_drag_operation(this: &AnyObject, _: Sel, _: *mut AnyObject) {
@@ -4448,6 +4766,310 @@ extern "C" fn toggle_tab_bar(this: &AnyObject, _sel: Sel, _id: *mut AnyObject) {
 mod tests {
     use super::*;
 
+    /// A private board this test owns, released globally at the end so the shared
+    /// pasteboard server keeps nothing from the run.
+    fn private_board() -> Retained<AnyObject> {
+        unsafe { msg_send![class!(NSPasteboard), pasteboardWithUniqueName] }
+    }
+
+    fn release(board: &AnyObject) {
+        let _: () = unsafe { msg_send![board, releaseGlobally] };
+    }
+
+    /// A delegate with the two methods AppKit requires of a file-promise provider. The test
+    /// never asks it to write the promise.
+    fn promise_delegate() -> Retained<AnyObject> {
+        extern "C-unwind" fn file_name(
+            _: &AnyObject,
+            _: Sel,
+            _: *mut AnyObject,
+            _: *mut AnyObject,
+        ) -> *mut AnyObject {
+            Retained::autorelease_return(NSString::from_str("promised.png")).cast()
+        }
+        extern "C-unwind" fn write(
+            _: &AnyObject,
+            _: Sel,
+            _: *mut AnyObject,
+            _: *mut AnyObject,
+            _: *mut AnyObject,
+        ) {
+        }
+        static CLASS: std::sync::OnceLock<&'static AnyClass> = std::sync::OnceLock::new();
+        let class = CLASS.get_or_init(|| {
+            let mut builder = ClassBuilder::new(c"GPUIPromiseTestDelegate", class!(NSObject))
+                .expect("test delegate class");
+            unsafe {
+                builder.add_method(
+                    sel!(filePromiseProvider:fileNameForType:),
+                    file_name as extern "C-unwind" fn(_, _, _, _) -> _,
+                );
+                builder.add_method(
+                    sel!(filePromiseProvider:writePromiseToURL:completionHandler:),
+                    write as extern "C-unwind" fn(_, _, _, _, _),
+                );
+            }
+            builder.register()
+        });
+        unsafe { msg_send![*class, new] }
+    }
+
+    /// One file-promise provider of `file_type`, as a drag source writes it. The test never
+    /// asks it to write the promise.
+    fn promise_object(file_type: &str) -> Retained<AnyObject> {
+        let file_type = NSString::from_str(file_type);
+        let delegate = promise_delegate();
+        // SAFETY: the provider class implements the delegate selectors AppKit requires.
+        unsafe {
+            let allocated: objc2::rc::Allocated<AnyObject> =
+                msg_send![class!(NSFilePromiseProvider), alloc];
+            msg_send![allocated, initWithFileType: &*file_type, delegate: &*delegate]
+        }
+    }
+
+    /// Put one file-promise provider of `file_type` on the board, as Safari's image drag does.
+    fn write_promise(board: &AnyObject, file_type: &str) {
+        write_objects(board, &[promise_object(file_type)]);
+    }
+
+    /// Write `objects` to the board in one `writeObjects:` call, as a drag source does.
+    fn write_objects(board: &AnyObject, objects: &[Retained<AnyObject>]) {
+        let objects = NSArray::<AnyObject>::from_retained_slice(objects);
+        // SAFETY: the board and the objects are live, and each object is a pasteboard writer.
+        let wrote: bool = unsafe { msg_send![board, writeObjects: &*objects] };
+        assert!(wrote, "the test board took the objects");
+    }
+
+    /// The file URL a drag source writes for `bytes`, built from the raw file-system name so
+    /// non-UTF-8 bytes reach Foundation unchanged.
+    fn file_url_object(bytes: &[u8]) -> Retained<AnyObject> {
+        let c_name = CString::new(bytes).expect("a path without an interior nul");
+        let name = NonNull::new(c_name.as_ptr().cast_mut()).expect("a non-null C string");
+        // SAFETY: `name` points at a nul-terminated copy that `c_name` keeps alive for the call.
+        let url = unsafe {
+            NSURL::fileURLWithFileSystemRepresentation_isDirectory_relativeToURL(name, false, None)
+        };
+        // SAFETY: an NSURL is an Objective-C object, so the same reference is valid as an AnyObject.
+        unsafe { Retained::cast_unchecked(url) }
+    }
+
+    /// A web URL object, as a drag from a web page writes it.
+    fn web_url_object(text: &str) -> Retained<AnyObject> {
+        let url = NSURL::URLWithString(&NSString::from_str(text)).expect("a web URL");
+        // SAFETY: an NSURL is an Objective-C object, so the same reference is valid as an AnyObject.
+        unsafe { Retained::cast_unchecked(url) }
+    }
+
+    /// A board holding one explicit `public.file-url` string, with no NSURL object beside it,
+    /// is matched by the registered types and decoded to its path.
+    #[test]
+    fn an_explicit_file_url_item_is_matched_and_decoded() {
+        autoreleasepool(|_| {
+            let board = private_board();
+            let path = "/tmp/snafu-admission/explicit name.png";
+            let url = file_url_object(path.as_bytes());
+            // SAFETY: `absoluteString` is a getter on a live NSURL.
+            let absolute: Option<Retained<NSString>> = unsafe { msg_send![&*url, absoluteString] };
+            let absolute = absolute.expect("a file URL has an absolute string");
+            // SAFETY: AppKit's exported pasteboard-type constant is valid while the framework is loaded.
+            let types = NSArray::<NSString>::from_slice(&[unsafe { NSPasteboardTypeFileURL }]);
+            // SAFETY: the board is a live pasteboard and the type array holds live NSString types.
+            let _: isize = unsafe {
+                msg_send![&*board, declareTypes: &*types, owner: ptr::null::<AnyObject>()]
+            };
+            // SAFETY: the board is live and the string and type are live NSStrings.
+            let wrote: bool = unsafe {
+                msg_send![&*board, setString: &*absolute, forType: NSPasteboardTypeFileURL]
+            };
+            assert!(wrote, "the test board took the file URL string");
+            // SAFETY: the board is live and the registered types are a live NSArray of NSString.
+            let available: *mut NSString =
+                unsafe { msg_send![&*board, availableTypeFromArray: &*dragged_types()] };
+            assert!(
+                !available.is_null(),
+                "the window registers the file-URL type"
+            );
+            let decoded = external_paths_from_pasteboard(Retained::as_ptr(&board).cast_mut())
+                .expect("a file URL board is admitted");
+            assert_eq!(decoded.paths(), [PathBuf::from(path)]);
+            release(&board);
+        });
+    }
+
+    /// Foundation normalizes Unicode to the filesystem form. Spaces and literal escape-looking
+    /// text must survive without a second URL decode in the drop handler.
+    #[test]
+    fn escaped_and_unicode_file_names_round_trip_exactly() {
+        autoreleasepool(|_| {
+            for name in [
+                "dropped cafe\u{301} 100%.png",
+                "two words.png",
+                "literal%2F%20image.png",
+                "日本語 image.png",
+            ] {
+                let board = private_board();
+                let path = format!("/tmp/snafu-admission/{name}");
+                write_objects(&board, &[file_url_object(path.as_bytes())]);
+                let decoded = external_paths_from_pasteboard(Retained::as_ptr(&board).cast_mut())
+                    .expect("a file URL board is admitted");
+                assert_eq!(decoded.paths(), [PathBuf::from(path.as_str())], "{name}");
+                release(&board);
+            }
+        });
+    }
+
+    /// A raw filesystem URL can contain non-UTF-8 bytes, but AppKit cannot reconstruct its
+    /// filesystem representation after pasteboard serialization. Reject it without substituting
+    /// replacement characters or admitting the other file as a partial drop.
+    #[test]
+    fn an_unreadable_non_utf8_url_rejects_the_whole_board() {
+        autoreleasepool(|_| {
+            let board = private_board();
+            let bytes: &[u8] = b"/tmp/snafu-admission/caf\xE9-\xFF.png";
+            write_objects(
+                &board,
+                &[
+                    file_url_object(b"/tmp/snafu-admission/ordinary.png"),
+                    file_url_object(bytes),
+                ],
+            );
+            assert!(external_paths_from_pasteboard(Retained::as_ptr(&board).cast_mut()).is_none());
+            release(&board);
+        });
+    }
+
+    /// Several file URLs on one board are all retained.
+    #[test]
+    fn multiple_file_urls_are_all_retained() {
+        autoreleasepool(|_| {
+            let board = private_board();
+            let first = "/tmp/snafu-admission/first.png";
+            let second = "/tmp/snafu-admission/second.png";
+            write_objects(
+                &board,
+                &[
+                    file_url_object(first.as_bytes()),
+                    file_url_object(second.as_bytes()),
+                ],
+            );
+            let decoded = external_paths_from_pasteboard(Retained::as_ptr(&board).cast_mut())
+                .expect("a multi-file board is admitted");
+            let mut paths = decoded.paths().to_vec();
+            paths.sort();
+            assert_eq!(paths, [PathBuf::from(first), PathBuf::from(second)]);
+            release(&board);
+        });
+    }
+
+    /// A file and a web URL on one board admit only the file: the file-URL-only read never
+    /// returns the web item as a path.
+    #[test]
+    fn a_file_and_a_web_url_admit_only_the_file() {
+        autoreleasepool(|_| {
+            let board = private_board();
+            let path = "/tmp/snafu-admission/selected.png";
+            write_objects(
+                &board,
+                &[
+                    file_url_object(path.as_bytes()),
+                    web_url_object("https://example.com/picture.png"),
+                ],
+            );
+            let decoded = external_paths_from_pasteboard(Retained::as_ptr(&board).cast_mut())
+                .expect("the file is admitted");
+            assert_eq!(decoded.paths(), [PathBuf::from(path)]);
+            release(&board);
+        });
+    }
+
+    /// A file preview beside a promise keeps its path: the file URL is admitted as it is,
+    /// and the promise adds no path of its own.
+    #[test]
+    fn a_file_preview_beside_a_promise_keeps_its_path() {
+        autoreleasepool(|_| {
+            let board = private_board();
+            let path = "/tmp/snafu-admission/preview.png";
+            write_objects(
+                &board,
+                &[
+                    file_url_object(path.as_bytes()),
+                    promise_object("public.png"),
+                ],
+            );
+            let decoded = external_paths_from_pasteboard(Retained::as_ptr(&board).cast_mut())
+                .expect("the preview's file is admitted");
+            assert_eq!(decoded.paths(), [PathBuf::from(path)]);
+            release(&board);
+        });
+    }
+
+    /// A file URL that cannot be converted to a path rejects the whole board: the other file
+    /// is not admitted alone, so the drop is never a silent subset.
+    #[test]
+    fn an_unconvertible_file_url_rejects_the_whole_board() {
+        autoreleasepool(|_| {
+            let board = private_board();
+            let short = "/tmp/snafu-admission/short.png";
+            let long = format!("/tmp/snafu-admission/{}.png", "x".repeat(1100));
+            write_objects(
+                &board,
+                &[
+                    file_url_object(short.as_bytes()),
+                    file_url_object(long.as_bytes()),
+                ],
+            );
+            assert!(external_paths_from_pasteboard(Retained::as_ptr(&board).cast_mut()).is_none());
+            release(&board);
+        });
+    }
+
+    #[test]
+    fn a_promise_only_board_is_admitted_without_paths() {
+        autoreleasepool(|_| {
+            let board = private_board();
+            let _: isize = unsafe { msg_send![&*board, clearContents] };
+            write_promise(&board, "public.png");
+            let available: *mut NSString =
+                unsafe { msg_send![&*board, availableTypeFromArray: &*dragged_types()] };
+            assert!(
+                !available.is_null(),
+                "the window registers a type offered by the promise"
+            );
+            let decoded = external_paths_from_pasteboard(Retained::as_ptr(&board).cast_mut())
+                .expect("a genuine promise is admitted");
+            assert!(decoded.paths().is_empty(), "the promise supplies no paths");
+            release(&board);
+        });
+    }
+
+    #[test]
+    fn a_web_url_board_is_not_admitted() {
+        autoreleasepool(|_| {
+            let board = private_board();
+            let _: isize = unsafe { msg_send![&*board, clearContents] };
+            let url = NSURL::URLWithString(&NSString::from_str("https://example.com/picture.png"))
+                .expect("a web URL");
+            let objects = NSArray::<NSURL>::from_slice(&[&*url]);
+            let wrote: bool = unsafe { msg_send![&*board, writeObjects: &*objects] };
+            assert!(wrote);
+            assert!(
+                external_paths_from_pasteboard(Retained::as_ptr(&board).cast_mut()).is_none(),
+                "arbitrary web URLs are not admitted as a drag"
+            );
+            release(&board);
+        });
+    }
+
+    #[test]
+    fn an_empty_board_is_not_admitted() {
+        autoreleasepool(|_| {
+            let board = private_board();
+            let _: isize = unsafe { msg_send![&*board, clearContents] };
+            assert!(external_paths_from_pasteboard(Retained::as_ptr(&board).cast_mut()).is_none());
+            release(&board);
+        });
+    }
+
     #[test]
     fn display_id_for_screen_handles_missing_metadata() {
         assert_eq!(display_id_for_screen(ptr::null_mut::<AnyObject>()), None);
@@ -4493,6 +5115,34 @@ mod tests {
                 .instance_variable(c"deviceDescription")
                 .expect("test screen description ivar")
                 .load::<*mut AnyObject>(screen)
+        }
+    }
+
+    /// GPUIView answers the accessibility questions AppKit sends it (children, focus and hit
+    /// tests) itself. AppKit asks the view under the pointer and the first responder, both
+    /// GPUIView, so a view falling back to NSView's answers reports the window instead of the
+    /// control: pointing tools cannot press a control and screen readers cannot follow focus.
+    #[test]
+    fn gpui_view_implements_its_own_accessibility_methods() {
+        // SAFETY: the class is registered at load time and lives for the process.
+        let view = unsafe { &*VIEW_CLASS };
+        for selector in [
+            sel!(accessibilityChildren),
+            sel!(accessibilityFocusedUIElement),
+            sel!(accessibilityHitTest:),
+        ] {
+            let own = view
+                .instance_method(selector)
+                .map(|method| method.implementation());
+            let inherited = class!(NSView)
+                .instance_method(selector)
+                .map(|method| method.implementation());
+            assert!(own.is_some(), "GPUIView responds to {selector:?}");
+            assert_ne!(
+                own.map(|imp| imp as usize),
+                inherited.map(|imp| imp as usize),
+                "GPUIView answers {selector:?} itself"
+            );
         }
     }
 }
