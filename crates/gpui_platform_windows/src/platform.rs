@@ -74,7 +74,9 @@ pub struct WindowsPlatform {
     disable_direct_composition: bool,
     windows_build_number: u32,
     has_package_identity: bool,
-    app_identity: RefCell<Option<(String, String)>>,
+    /// The identifier and name from `set_app_identity`. Shared with each window, so a native
+    /// prompt can be captioned with the app's name whenever it is set.
+    app_identity: Rc<RefCell<Option<(String, String)>>>,
     system_notifications: RefCell<SystemNotificationState>,
 }
 
@@ -91,8 +93,11 @@ pub(crate) struct WindowsPlatformState {
     callbacks: PlatformCallbacks,
     menus: RefCell<Vec<OwnedMenu>>,
     jump_list: RefCell<JumpList>,
-    // NOTE: standard cursor handles don't need to close.
-    pub(crate) current_cursor: Cell<Option<HCURSOR>>,
+    /// Shared with every HWND so a replaced custom handle is never cached.
+    current_cursor: Rc<Cell<Option<HCURSOR>>>,
+    /// The native image cursor shown now (Snafu): its identity and owned handle,
+    /// destroyed once replaced.
+    custom_cursor: Cell<Option<(u64, HCURSOR)>>,
     /// Shared with each window so `WM_SETCURSOR` can read it directly.
     pub(crate) cursor_visible: Arc<AtomicBool>,
     /// Shared with each window to coordinate draws across windows on the UI
@@ -126,7 +131,8 @@ impl WindowsPlatformState {
         Self {
             callbacks,
             jump_list: RefCell::new(jump_list),
-            current_cursor: Cell::new(current_cursor),
+            current_cursor: Rc::new(Cell::new(current_cursor)),
+            custom_cursor: Cell::new(None),
             cursor_visible: Arc::new(AtomicBool::new(true)),
             draw_coordinator: Rc::new(DrawCoordinator::new()),
             graphics: RefCell::new(None),
@@ -289,23 +295,13 @@ impl WindowsPlatform {
             windows_build_number: windows_build_number(),
             has_package_identity: has_package_identity(),
             drop_target_helper,
-            app_identity: RefCell::new(None),
+            app_identity: Rc::new(RefCell::new(None)),
             system_notifications: RefCell::new(system_notifications),
         })
     }
 
     pub(crate) fn window_from_hwnd(&self, hwnd: HWND) -> Option<Rc<WindowsWindowInner>> {
         self.inner.window_from_hwnd(hwnd)
-    }
-
-    #[inline]
-    fn post_message(&self, message: u32, wparam: WPARAM, lparam: LPARAM) {
-        self.raw_window_handles
-            .read()
-            .iter()
-            .for_each(|handle| unsafe {
-                PostMessageW(Some(handle.as_raw()), message, wparam, lparam).log_err();
-            });
     }
 
     fn generate_creation_info(&self) -> Result<WindowCreationInfo> {
@@ -319,7 +315,7 @@ impl WindowsPlatform {
         Ok(WindowCreationInfo {
             icon: self.icon,
             executor: self.foreground_executor.clone(),
-            current_cursor: self.inner.state.current_cursor.get(),
+            current_cursor: self.inner.state.current_cursor.clone(),
             cursor_visible: self.inner.state.cursor_visible.clone(),
             drop_target_helper: self
                 .drop_target_helper
@@ -332,6 +328,7 @@ impl WindowsPlatform {
             windows_build_number: self.windows_build_number,
             graphics,
             draw_coordinator: self.inner.state.draw_coordinator.clone(),
+            app_identity: self.app_identity.clone(),
         })
     }
 
@@ -552,6 +549,41 @@ fn encode_restart_arguments(arguments: &[OsString]) -> OsString {
     OsString::from_wide(&encoded)
 }
 
+impl WindowsPlatform {
+    fn show_cursor(&self, cursor: Option<HCURSOR>) {
+        let previous = self.inner.state.current_cursor.replace(cursor);
+        if previous == cursor {
+            return;
+        }
+
+        // SAFETY: this is the UI thread, and both the old and replacement
+        // handles are still valid. Only replace an active owned cursor or
+        // reflect a change between a visible and an absent cursor.
+        unsafe {
+            let old_owned = self
+                .inner
+                .state
+                .custom_cursor
+                .get()
+                .map(|(_, handle)| handle);
+            if previous.is_some() != cursor.is_some() || old_owned == Some(GetCursor()) {
+                let visible = self.inner.state.cursor_visible.load(Ordering::Relaxed);
+                SetCursor(cursor.filter(|_| visible));
+            }
+        }
+    }
+
+    /// Record the custom cursor now shown, destroying the one it replaces.
+    fn replace_custom_cursor(&self, cursor: Option<(u64, HCURSOR)>) {
+        if let Some((_, old)) = self.inner.state.custom_cursor.replace(cursor) {
+            if cursor.is_none_or(|(_, new)| new.0 != old.0) {
+                // SAFETY: this owned cursor is no longer selected or published to live windows.
+                unsafe { DestroyCursor(old) }.log_err();
+            }
+        }
+    }
+}
+
 impl Platform for WindowsPlatform {
     fn platform_info(&self) -> gpui::PlatformInfo {
         gpui::PlatformInfo {
@@ -609,24 +641,52 @@ impl Platform for WindowsPlatform {
         if !self.headless {
             self.connect_initially();
         }
+        // Snafu: the AppWindow caption host is created on this thread before the launch
+        // callback and before any SDK window mutation. It drives queued caption work only
+        // between outer message turns (never inside a dispatch or under a GPUI borrow), and
+        // is inert when the native caption is disabled.
+        let mut caption_host =
+            crate::app_window_caption::CaptionHost::new(self.handle, self.inner.validation_number);
         on_finish_launching();
+        caption_host.drive();
 
         let mut msg = MSG::default();
-        unsafe {
-            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-                if !self.inner.translate_accelerator(&msg) {
-                    _ = TranslateMessage(&msg);
-                    DispatchMessageW(&msg);
+        let pump_failed = unsafe {
+            loop {
+                // Distinguish a message (>0), WM_QUIT (0) and the -1 error: only a clean 0
+                // is an approved exit, and an error goes through the epilogue's policy.
+                let received = GetMessageW(&mut msg, None, 0, 0);
+                if received.0 > 0 {
+                    // The App SDK subclass chain gets the first look while a caption is
+                    // attached; a consumed message is still followed by a drive.
+                    if caption_host.pretranslate(&msg) {
+                        caption_host.drive();
+                        continue;
+                    }
+                    if !self.inner.translate_accelerator(&msg) {
+                        _ = TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                    caption_host.drive();
+                    continue;
                 }
+                if received.0 < 0 {
+                    log::error!("GetMessageW failed: {:?}", GetLastError());
+                }
+                break received.0 < 0;
             }
-        }
+        };
 
+        // Seal new attachments, run the quit callback outside every platform borrow, then
+        // follow the caption host's terminal ownership policy.
+        caption_host.seal();
         self.inner.with_callback(
             |callbacks| &callbacks.quit,
             |callback| {
                 callback();
             },
         );
+        caption_host.epilogue(pump_failed);
     }
 
     fn quit(&self) {
@@ -927,6 +987,11 @@ impl Platform for WindowsPlatform {
     }
 
     fn set_app_identity(&self, identifier: &str, name: &str) {
+        // Recorded first: native prompts are captioned with the name even when the system
+        // already grants the AUMID to a packaged process. Notifications read it only without
+        // package identity, so recording it here does not change them.
+        *self.app_identity.borrow_mut() = Some((identifier.to_string(), name.to_string()));
+
         // If the process has package identity, it's automatally granted an AUMID by the system.
         if self.has_package_identity {
             return;
@@ -941,7 +1006,6 @@ impl Platform for WindowsPlatform {
         } {
             log::warn!("failed to set the process AppUserModelID: {error}");
         }
-        *self.app_identity.borrow_mut() = Some((identifier.to_string(), name.to_string()));
     }
 
     fn show_system_notification(&self, notification: gpui::SystemNotification) {
@@ -1014,14 +1078,29 @@ impl Platform for WindowsPlatform {
     }
 
     fn set_cursor_style(&self, style: CursorStyle) {
-        let hcursor = load_cursor(style);
-        if self.inner.state.current_cursor.get().map(|c| c.0) != hcursor.map(|c| c.0) {
-            self.post_message(
-                WM_GPUI_CURSOR_STYLE_CHANGED,
-                WPARAM(self.inner.validation_number),
-                LPARAM(hcursor.map_or(0, |c| c.0 as isize)),
-            );
-            self.inner.state.current_cursor.set(hcursor);
+        self.show_cursor(load_cursor(style));
+        self.replace_custom_cursor(None);
+    }
+
+    fn set_custom_cursor(&self, cursor: &gpui::CustomCursor) {
+        if self
+            .inner
+            .state
+            .custom_cursor
+            .get()
+            .is_some_and(|(id, _)| id == cursor.id())
+        {
+            return;
+        }
+        match crate::custom_cursor::create_custom_cursor(cursor) {
+            Ok(native) => {
+                self.show_cursor(Some(native));
+                self.replace_custom_cursor(Some((cursor.id(), native)));
+            }
+            Err(error) => {
+                log::error!("Creating native image cursor failed: {error:#}");
+                self.set_cursor_style(CursorStyle::Arrow);
+            }
         }
     }
 
@@ -1533,7 +1612,7 @@ impl Drop for WindowsPlatform {
 pub(crate) struct WindowCreationInfo {
     pub(crate) icon: HICON,
     pub(crate) executor: ForegroundExecutor,
-    pub(crate) current_cursor: Option<HCURSOR>,
+    pub(crate) current_cursor: Rc<Cell<Option<HCURSOR>>>,
     pub(crate) cursor_visible: Arc<AtomicBool>,
     pub(crate) drop_target_helper: IDropTargetHelper,
     pub(crate) validation_number: usize,
@@ -1544,6 +1623,8 @@ pub(crate) struct WindowCreationInfo {
     pub(crate) graphics: GraphicsSession,
     /// Shared with [`WindowsPlatformState::draw_coordinator`] and every other window.
     pub(crate) draw_coordinator: Rc<DrawCoordinator>,
+    /// The app identity set on the platform, shared so native prompts read its name.
+    pub(crate) app_identity: Rc<RefCell<Option<(String, String)>>>,
 }
 
 struct PlatformWindowCreateContext {
@@ -1707,20 +1788,49 @@ fn file_save_dialog(
         };
     }
 
-    if let Some(suggested_name) = suggested_name {
+    if let Some(suggested_name) = &suggested_name {
         unsafe {
             dialog
-                .SetFileName(&HSTRING::from(suggested_name))
+                .SetFileName(&HSTRING::from(suggested_name.as_str()))
                 .context("failed to set file name")
                 .log_err()
         };
     }
 
+    // The suggested name's extension, when it has one, gets its own filter in front of All files,
+    // so the dialog opens on that type. The filter strings are owned here until Show returns.
+    let extension = suggested_name
+        .as_deref()
+        .and_then(|name| Path::new(name).extension()?.to_str())
+        .filter(|extension| !extension.is_empty());
+    let extension_filter = extension.map(|extension| {
+        (
+            HSTRING::from(format!("{} file", extension.to_uppercase())),
+            HSTRING::from(format!("*.{extension}")),
+        )
+    });
+    let mut filters = Vec::with_capacity(2);
+    if let Some((name, spec)) = &extension_filter {
+        filters.push(Common::COMDLG_FILTERSPEC {
+            pszName: PCWSTR(name.as_ptr()),
+            pszSpec: PCWSTR(spec.as_ptr()),
+        });
+    }
+    filters.push(Common::COMDLG_FILTERSPEC {
+        pszName: windows::core::w!("All files"),
+        pszSpec: windows::core::w!("*.*"),
+    });
+    // SetDefaultExtension takes the extension without its dot, so a bare typed name gets it.
+    let default_extension = extension.map(HSTRING::from);
+
     unsafe {
-        dialog.SetFileTypes(&[Common::COMDLG_FILTERSPEC {
-            pszName: windows::core::w!("All files"),
-            pszSpec: windows::core::w!("*.*"),
-        }])?;
+        dialog.SetFileTypes(&filters)?;
+        if let Some(default_extension) = &default_extension {
+            dialog
+                .SetDefaultExtension(default_extension)
+                .context("failed to set default extension")
+                .log_err();
+        }
         if let Err(error) = dialog.Show(window) {
             if error.code() == HRESULT::from_win32(ERROR_CANCELLED.0) {
                 return Ok(None);

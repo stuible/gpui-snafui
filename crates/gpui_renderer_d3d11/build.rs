@@ -23,7 +23,8 @@ fn shader_object_name(module: &str, file_suffix: &str) -> String {
     format!("{module}_{file_suffix}.cso")
 }
 
-/// Builds that target Windows embed precompiled HLSL shaders.
+/// Builds that target Windows embed precompiled HLSL shaders by default.
+/// The `runtime_shaders` feature compiles the HLSL on the target instead.
 ///
 /// On Windows they are compiled with `fxc.exe`. Other hosts (e.g. cross-compiling
 /// with `cargo-xwin`) have no `fxc.exe`, so set `GPUI_SHADERS_DIR` to a directory
@@ -36,7 +37,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=GPUI_SHADERS_DIR");
 
     let targets_windows = env::var("CARGO_CFG_TARGET_OS").is_ok_and(|os| os == "windows");
-    if !targets_windows {
+    if !targets_windows || cfg!(feature = "runtime_shaders") {
         return;
     }
     let debug_assertions = env::var_os("CARGO_CFG_DEBUG_ASSERTIONS").is_some();

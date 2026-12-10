@@ -1227,10 +1227,14 @@ impl<T> PipelineState<T> {
         buffer_size: usize,
         blend_state: ID3D11BlendState,
     ) -> Result<Self> {
-        let vertex =
-            create_vertex_shader(device, shader_bytes(shader_module, ShaderStage::Vertex)?)?;
-        let fragment =
-            create_fragment_shader(device, shader_bytes(shader_module, ShaderStage::Fragment)?)?;
+        let vertex = create_vertex_shader(
+            device,
+            shader_bytes(shader_module, ShaderStage::Vertex)?.as_ref(),
+        )?;
+        let fragment = create_fragment_shader(
+            device,
+            shader_bytes(shader_module, ShaderStage::Fragment)?.as_ref(),
+        )?;
 
         Ok(PipelineState {
             vertex,
@@ -1329,11 +1333,11 @@ impl OpaqueQuadPipeline {
     fn new(device: &ID3D11Device) -> Result<Self> {
         let vertex = create_vertex_shader(
             device,
-            shader_bytes(ShaderModule::OpaqueQuad, ShaderStage::Vertex)?,
+            shader_bytes(ShaderModule::OpaqueQuad, ShaderStage::Vertex)?.as_ref(),
         )?;
         let fragment = create_fragment_shader(
             device,
-            shader_bytes(ShaderModule::OpaqueQuad, ShaderStage::Fragment)?,
+            shader_bytes(ShaderModule::OpaqueQuad, ShaderStage::Fragment)?.as_ref(),
         )?;
         Ok(OpaqueQuadPipeline {
             vertex,
@@ -1788,48 +1792,127 @@ pub(crate) mod shader_resources {
         Fragment,
     }
 
-    macro_rules! compiled_shader {
-        ($name:literal) => {
-            include_bytes!(concat!(env!("OUT_DIR"), "/", $name, ".cso"))
-        };
+    // One table covers the current HLSL entry points in both build modes.
+    macro_rules! shader {
+        ($module:literal, vertex) => {{
+            #[cfg(feature = "runtime_shaders")]
+            let result = compile(concat!($module, "_vertex\0"), windows::core::s!("vs_4_1"));
+            #[cfg(not(feature = "runtime_shaders"))]
+            let result = precompiled(include_bytes!(concat!(
+                env!("OUT_DIR"),
+                "/",
+                $module,
+                "_vs.cso"
+            )));
+            result
+        }};
+        ($module:literal, fragment) => {{
+            #[cfg(feature = "runtime_shaders")]
+            let result = compile(concat!($module, "_fragment\0"), windows::core::s!("ps_4_1"));
+            #[cfg(not(feature = "runtime_shaders"))]
+            let result = precompiled(include_bytes!(concat!(
+                env!("OUT_DIR"),
+                "/",
+                $module,
+                "_ps.cso"
+            )));
+            result
+        }};
     }
 
-    pub(crate) fn shader_bytes(module: ShaderModule, stage: ShaderStage) -> Result<&'static [u8]> {
-        let bytes: &'static [u8] = match (module, stage) {
-            (ShaderModule::Quad, ShaderStage::Vertex) => compiled_shader!("quad_vs"),
-            (ShaderModule::Quad, ShaderStage::Fragment) => compiled_shader!("quad_ps"),
-            (ShaderModule::OpaqueQuad, ShaderStage::Vertex) => compiled_shader!("opaque_quad_vs"),
-            (ShaderModule::OpaqueQuad, ShaderStage::Fragment) => compiled_shader!("opaque_quad_ps"),
-            (ShaderModule::Shadow, ShaderStage::Vertex) => compiled_shader!("shadow_vs"),
-            (ShaderModule::Shadow, ShaderStage::Fragment) => compiled_shader!("shadow_ps"),
-            (ShaderModule::Underline, ShaderStage::Vertex) => compiled_shader!("underline_vs"),
-            (ShaderModule::Underline, ShaderStage::Fragment) => compiled_shader!("underline_ps"),
-            (ShaderModule::PathTile, ShaderStage::Vertex) => compiled_shader!("path_tile_vs"),
-            (ShaderModule::PathTile, ShaderStage::Fragment) => compiled_shader!("path_tile_ps"),
-            (ShaderModule::MonochromeSprite, ShaderStage::Vertex) => {
-                compiled_shader!("monochrome_sprite_vs")
-            }
-            (ShaderModule::MonochromeSprite, ShaderStage::Fragment) => {
-                compiled_shader!("monochrome_sprite_ps")
-            }
-            (ShaderModule::SubpixelSprite, ShaderStage::Vertex) => {
-                compiled_shader!("subpixel_sprite_vs")
-            }
-            (ShaderModule::SubpixelSprite, ShaderStage::Fragment) => {
-                compiled_shader!("subpixel_sprite_ps")
-            }
-            (ShaderModule::PolychromeSprite, ShaderStage::Vertex) => {
-                compiled_shader!("polychrome_sprite_vs")
-            }
-            (ShaderModule::PolychromeSprite, ShaderStage::Fragment) => {
-                compiled_shader!("polychrome_sprite_ps")
-            }
-        };
+    pub(crate) fn shader_bytes(
+        module: ShaderModule,
+        stage: ShaderStage,
+    ) -> Result<std::borrow::Cow<'static, [u8]>> {
+        use ShaderModule::*;
+        use ShaderStage::*;
+        match (module, stage) {
+            (Quad, Vertex) => shader!("quad", vertex),
+            (Quad, Fragment) => shader!("quad", fragment),
+            (OpaqueQuad, Vertex) => shader!("opaque_quad", vertex),
+            (OpaqueQuad, Fragment) => shader!("opaque_quad", fragment),
+            (Shadow, Vertex) => shader!("shadow", vertex),
+            (Shadow, Fragment) => shader!("shadow", fragment),
+            (Underline, Vertex) => shader!("underline", vertex),
+            (Underline, Fragment) => shader!("underline", fragment),
+            (PathTile, Vertex) => shader!("path_tile", vertex),
+            (PathTile, Fragment) => shader!("path_tile", fragment),
+            (MonochromeSprite, Vertex) => shader!("monochrome_sprite", vertex),
+            (MonochromeSprite, Fragment) => shader!("monochrome_sprite", fragment),
+            (SubpixelSprite, Vertex) => shader!("subpixel_sprite", vertex),
+            (SubpixelSprite, Fragment) => shader!("subpixel_sprite", fragment),
+            (PolychromeSprite, Vertex) => shader!("polychrome_sprite", vertex),
+            (PolychromeSprite, Fragment) => shader!("polychrome_sprite", fragment),
+        }
+    }
+
+    #[cfg(not(feature = "runtime_shaders"))]
+    fn precompiled(bytes: &'static [u8]) -> Result<std::borrow::Cow<'static, [u8]>> {
         // The build script emits empty placeholders when it cannot run fxc.exe.
         anyhow::ensure!(
             !bytes.is_empty(),
             "gpui_renderer_d3d11 was built without compiled shaders; see build.rs"
         );
-        Ok(bytes)
+        Ok(std::borrow::Cow::Borrowed(bytes))
+    }
+
+    #[cfg(feature = "runtime_shaders")]
+    fn compile(
+        entry: &'static str,
+        target: windows::core::PCSTR,
+    ) -> Result<std::borrow::Cow<'static, [u8]>> {
+        use windows::{
+            Win32::Graphics::Direct3D::Fxc::{
+                D3DCOMPILE_DEBUG, D3DCOMPILE_OPTIMIZATION_LEVEL3, D3DCOMPILE_SKIP_OPTIMIZATION,
+                D3DCompile,
+            },
+            core::{PCSTR, s},
+        };
+
+        let source = include_bytes!("shaders.hlsl");
+        let flags = if cfg!(debug_assertions) {
+            D3DCOMPILE_DEBUG | D3DCOMPILE_SKIP_OPTIMIZATION
+        } else {
+            D3DCOMPILE_OPTIMIZATION_LEVEL3
+        };
+        let mut shader = None;
+        let mut diagnostics = None;
+        // SAFETY: the source and NUL-terminated names live through the call. The
+        // returned blobs are owned COM references.
+        let result = unsafe {
+            D3DCompile(
+                source.as_ptr().cast(),
+                source.len(),
+                s!("shaders.hlsl"),
+                None,
+                None,
+                PCSTR::from_raw(entry.as_ptr()),
+                target,
+                flags,
+                0,
+                &mut shader,
+                Some(&mut diagnostics),
+            )
+        };
+        // SAFETY: D3DCompiler owns each blob's nonempty byte buffer until the blob is dropped.
+        // The copy keeps the shader bytecode alive for the caller.
+        let copy_blob = |blob: windows::Win32::Graphics::Direct3D::ID3DBlob| unsafe {
+            let len = blob.GetBufferSize();
+            if len == 0 {
+                return Vec::new();
+            }
+            std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), len).to_vec()
+        };
+        if let Err(error) = result {
+            let diagnostic_bytes = diagnostics.map(copy_blob).unwrap_or_default();
+            let message = String::from_utf8_lossy(&diagnostic_bytes);
+            anyhow::bail!(
+                "D3DCompile failed for {}: {error}: {}",
+                entry.trim_end_matches('\0'),
+                message.trim_end_matches('\0')
+            );
+        }
+        let shader = shader.ok_or_else(|| anyhow::anyhow!("D3DCompile returned no shader"))?;
+        Ok(std::borrow::Cow::Owned(copy_blob(shader)))
     }
 }

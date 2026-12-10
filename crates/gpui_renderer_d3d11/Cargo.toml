@@ -15,6 +15,7 @@ path = "src/gpui_renderer_d3d11.rs"
 doctest = false
 
 [features]
+runtime_shaders = ["windows/Win32_Graphics_Direct3D_Fxc"]
 test-support = ["gpui/test-support", "dep:image"]
 
 [target.'cfg(target_os = "windows")'.dependencies]
